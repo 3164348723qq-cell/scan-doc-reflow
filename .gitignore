@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# Secrets & environment
+.env
+.env.*
+secrets/
+*api_key*
+*token*.txt
+
+# OS & editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Runtime & user document outputs (never commit scanned books or private outputs)
+*.pdf
+*.docx
+*.pptx
+*.xlsx
+*.zip
+*.tar.gz
+*_preview/
+byproducts/
+00_原始扫描件/
+01_工程/
+02_样页审阅/
+03_云端原始产物_*/
+04_原书疑点核对/
+05_最终交付/
+06_归档QA/
+profile.json

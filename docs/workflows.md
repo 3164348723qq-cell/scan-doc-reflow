@@ -1,0 +1,121 @@
+# 完整执行流程图附件（云端路线 A & 纯本地路线 B）
+
+本文档作为仓库主 `README.md` 的详细流程附件，展示 **云端路线 A** 与 **纯本地 OCR 路线 B** 的完整状态机视图，供深度用户与执行 Agent 按需查阅。
+
+- **橙色节点**：需要用户拍板的 3 个关键决策点；
+- **红色节点**：降级模式与诚实标注分支；
+- **绿色节点**：五格式纯净交付、4 级自适应质检门禁与透明收工汇报。
+
+---
+
+## 1. 云端路线 A（云端主力识别 + 本地重点精准校验）
+
+```mermaid
+flowchart TD
+    Start(["开始：提供扫描 PDF 或图片文件夹"]) --> Prep["0. 准备检查：静默读取本机密钥目录 / 核验云端平台连通与实时余额 / 检测本机轻量 OCR 端口"]
+    Prep --> S1["1. 原件只读锁存至 00_原始扫描件（图片自然排序 + 校方向 + 无损封 PDF + SHA-256）"]
+    S1 --> TextCheck{"扫描 PDF 是否自带文字层？"}
+    TextCheck -->|"是"| VisualSpot["抽查 3-5 页看图逐字核对"]
+    VisualSpot -->|"文字层准确"| U1
+    VisualSpot -->|"漏字/公式错位，弃用文字层"| U1
+    TextCheck -->|"否 / 图片输入"| U1
+
+    U1{"【用户决策 ①】确认页序、book_map 与样页数（默认报 总页数 × 10%，支持自定义）"}
+    U1 -->|"确认样页范围"| SampleRun["2. 极速样页小闭环：仅切所选样页上传云端识别 + 针对性校对，生成 02_样页审阅 五格式成品"]
+    SampleRun --> U2{"【用户决策 ②】审阅样页：定版型风格 + 提前交代避坑与注意事项"}
+    U2 -->|"需调整版式"| ReviseSample["旧样页归档至 改版记录/vN_说明/，按意见调整后重出样页"]
+    ReviseSample --> U2
+
+    U2 -->|"通过审批"| QualitySplit{"3. 扫描画质体检分流"}
+    QualitySplit -->|"常规 / 高清扫描（默认）"| LosslessSplit["无损按平台大小与页数上限拆片上传"]
+    QualitySplit -->|"重度脏扫描（歪斜/黑边/极暗）"| CleanPack["纠偏去黑边增强后控体积直接打包分片（水印压字不硬擦）"]
+
+    LosslessSplit --> CloudAll["全量云端串行识别（复用样页缓存、断网优先 resume 续拉）→ 归档 03_云端原始产物_from-平台名"]
+    CleanPack --> CloudAll
+
+    CloudAll --> MechCheck["4. 全书脚本机械预检（拦截奇数美元符、未闭合公式、复读死循环、页眉广告与缺图）"]
+    MechCheck --> HardwareCheck{"本机是否具备官方轻量本地 OCR？"}
+
+    HardwareCheck -->|"是（推荐完整模式）"| LocalVerify["本地精准狙击校验（不全量复跑）：仅复核机械报错页 + 公式表格难页 + 定比随机抽检页"]
+    HardwareCheck -->|"否（低配硬件降级）"| Degrade["跳过本地复识别，标注【未经异源校验】"]
+
+    LocalVerify --> Decide["三层裁决：机械拦截 → 可选评分器预筛 → 多模态 Agent 看原图直修清晰 OCR 误识"]
+    Degrade --> DraftFull
+    Decide --> DraftFull["5. 全书重排初稿生成，并汇总原件自身模糊/涂改/笔误至 06_归档QA/source_defects.json"]
+
+    DraftFull --> HasDefects{"全书是否存在原件自身疑点？"}
+    HasDefects -->|"无原件疑点"| BuildFinal
+    HasDefects -->|"存在原件疑点"| Workbench["一次性生成 04_原书疑点核对（原图 × 全书重排 PDF 双页对照工作台）"]
+    Workbench --> U3{"【用户决策 ③】双击 .bat 集中核对、红圈批注 → 一键批处理复制指令发给 Agent"}
+    U3 --> ApplyFix["Agent 二次核验红圈局部裁片防误读 → 按锚点批量回填修正并同步疑点状态"]
+    ApplyFix --> BuildFinal
+
+    BuildFinal["6. 生成 05_最终交付 纯净五格式（PDF / 原生 OMML DOCX / 离线 HTML / JSON / MD+image）与 SHA256SUMS"]
+    BuildFinal --> QA["4 级自适应门禁：PDF/HTML/MD 核验 + Word XML 静态全检 + 自动探测 Word / WPS / LibreOffice 静默渲染（三者皆无则平滑降级并提示）"]
+    QA -->|"发现渲染或公式异常"| FixQA["定位孤立运算符、OMML 空槽或排版异常并修复重测"]
+    FixQA --> BuildFinal
+    QA -->|"全部通过"| Report(["完成交付：回报五格式成品 + 有效总耗时与分阶段耗时 + 云端已用/剩余额度 + Agent Token 消耗（亿）"])
+
+    style U1 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
+    style U2 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
+    style U3 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
+    style Degrade fill:#fef2f2,stroke:#dc2626,stroke-width:1.5px,color:#991b1b
+    style BuildFinal fill:#f0fdf4,stroke:#16a34a,stroke-width:2px,color:#166534
+    style QA fill:#f0fdf4,stroke:#16a34a,stroke-width:2px,color:#166534
+    style Report fill:#dcfce7,stroke:#15803d,stroke-width:2px,color:#14532d
+```
+
+---
+
+## 2. 纯本地 OCR 路线 B（不依赖云端 OCR 平台）
+
+```mermaid
+flowchart TD
+    Start(["开始：提供扫描 PDF 或图片文件夹（不依赖云端 OCR）"]) --> EnvCheck["0. 本地环境自检：核验独立端口 /v1/models 身份（拦截 Ollama 碰撞）与当前可用显存"]
+    EnvCheck --> Lock["1. 原件只读锁存至 00_原始扫描件（图片自然排序 + 校方向 + 无损封 PDF + SHA-256）"]
+    Lock --> TextLayer{"扫描 PDF 是否自带文字层？"}
+    TextLayer -->|"是"| SpotText["抽查 3-5 页看图逐字核对"]
+    SpotText -->|"漏字/公式错位，弃用文字层"| U1
+    SpotText -->|"文字层准确"| U1
+    TextLayer -->|"否 / 图片输入"| U1
+
+    U1{"【用户决策 ①】确认页序、book_map 与样页数（默认报 总页数 × 10%，支持自定义）"}
+    U1 -->|"确认样页范围"| SampleRun["2. 极速样页小闭环：仅对所选样页运行本地 OCR（跑完即释显存），生成 02_样页审阅 五格式成品"]
+    SampleRun --> U2{"【用户决策 ②】审阅样页：定版型 + 提前交代避坑注意事项 + 敲定 B1/B2 主副策略"}
+    U2 -->|"需调整版式"| ReviseSample["上一版归档至 改版记录/vN_说明/，按意见调整后重出样页"]
+    ReviseSample --> U2
+
+    U2 -->|"通过审批"| PreMask["3. 本地预处理防线：按需做页眉日期格掩膜（防伪表格）与连通域插图预筛（水印压字不硬擦）"]
+    PreMask --> PrimaryRun["启动本地主引擎全量识别（复用样页缓存 + 落盘机械拦截 + repetition_penalty 自动单次重试）"]
+    PrimaryRun --> Free1["彻底停止主引擎并核验显存完全释放"]
+
+    Free1 --> ModeCheck{"本机是否具备第二款不同架构本地 OCR？"}
+    ModeCheck -->|"是（B1 满配双引擎串行）"| RiskFilter["4. 机械预检筛选风险页：拦截报错页 + 公式/表格密集页 + 疑似漏段页 + 定比随机抽检页"]
+    RiskFilter --> VerifyRun["串行启动高精度第二引擎仅校验筛出页（绝不全量复跑）→ 完成后立刻停止释放显存"]
+    VerifyRun --> Decide["三层裁决：机械淘汰异常 → 可选评分器串行预筛 → 多模态 Agent 看原图直修清晰 OCR 差异"]
+
+    ModeCheck -->|"否（B2 单模型轻量化降级）"| MechOnly["4. 全书脚本与结构机械校验（严禁同模型复跑），标注【未经异源校验】"]
+    MechOnly --> DraftFull
+    Decide --> DraftFull["生成全书重排初稿，并将原件自身模糊/涂改/疑似笔误汇总至 06_归档QA/source_defects.json"]
+
+    DraftFull --> HasDefects{"全书是否存在原件自身疑点？"}
+    HasDefects -->|"无原件疑点"| BuildFinal
+    HasDefects -->|"存在原件疑点"| Workbench["5. 一次性生成 04_原书疑点核对（原图 × 全书重排 PDF 双页对照台，零云端字样）"]
+    Workbench --> U3{"【用户决策 ③】双击 .bat 集中核对、红圈批注 → 一键批处理复制指令发给 Agent"}
+    U3 --> ApplyFix["Agent 二次核验红圈局部裁片防误读 → 按锚点批量回填修正并同步疑点状态"]
+    ApplyFix --> BuildFinal
+
+    BuildFinal["6. 生成 05_最终交付 纯净五格式（PDF / 原生 OMML DOCX / 离线 HTML / JSON / MD+image）与 SHA256SUMS"]
+    BuildFinal --> QA["4 级自适应门禁：PDF/HTML/MD 核验 + Word XML 静态全检 + 自动探测 Word / WPS / LibreOffice 静默渲染（三者皆无则平滑降级并提示）"]
+    QA -->|"发现渲染或公式异常"| FixQA["定位孤立运算符、OMML 空槽或排版异常并修复重测"]
+    FixQA --> BuildFinal
+    QA -->|"全部通过"| Done(["完成交付：回报五格式成品 + 有效总耗时与分阶段耗时 + Agent 与本地 OCR Token 消耗（亿）（不含云端额度）"])
+
+    style U1 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
+    style U2 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
+    style U3 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
+    style MechOnly fill:#fef2f2,stroke:#dc2626,stroke-width:1.5px,color:#991b1b
+    style BuildFinal fill:#f0fdf4,stroke:#16a34a,stroke-width:2px,color:#166534
+    style QA fill:#f0fdf4,stroke:#16a34a,stroke-width:2px,color:#166534
+    style Done fill:#dcfce7,stroke:#15803d,stroke-width:2px,color:#14532d
+```
