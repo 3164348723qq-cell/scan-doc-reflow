@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Environment preflight checker for scan-doc-reflow.
 
-Inspects Python version, core pip packages, headless Edge/Chrome,
-available DOCX QA renderers (Microsoft Word / WPS / LibreOffice),
-and optional NVIDIA GPU VRAM without modifying system state.
+Inspects Python version, core pip packages, Pandoc binary availability,
+headless Edge/Chrome, available DOCX QA renderers (Microsoft Word / WPS /
+LibreOffice), and optional NVIDIA GPU VRAM without modifying system state.
 """
 from __future__ import annotations
 
@@ -15,10 +15,16 @@ import subprocess
 import sys
 from pathlib import Path
 
+SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+from _common import find_browser, find_libreoffice
+
 REQUIRED_MODULES = [
     ("pymupdf", "pymupdf"),
     ("PIL", "Pillow"),
-    ("pypandoc", "pypandoc"),
+    ("pypandoc", "pypandoc-binary"),
     ("docx", "python-docx"),
     ("requests", "requests"),
 ]
@@ -28,37 +34,24 @@ OPTIONAL_MODULES = [
 ]
 
 
-def check_browser() -> str | None:
-    candidates = [
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    ]
-    for p in candidates:
-        if Path(p).is_file():
-            return p
-    for cmd in ("msedge", "google-chrome", "chromium", "chromium-browser", "chrome"):
-        hit = shutil.which(cmd)
-        if hit:
-            return hit
-    return None
+def check_pandoc_binary() -> tuple[bool, str | None, str | None]:
+    """Verify an actual pandoc executable is reachable via pypandoc or PATH."""
+    try:
+        import pypandoc
 
-
-def check_libreoffice() -> str | None:
-    for cmd in ("soffice.com", "soffice", "libreoffice"):
-        hit = shutil.which(cmd)
+        ver = str(pypandoc.get_pandoc_version())
+        path = str(pypandoc.get_pandoc_path())
+        return True, ver, path
+    except Exception:
+        hit = shutil.which("pandoc")
         if hit:
-            return hit
-    for p in [
-        Path.home() / "AppData" / "Local" / "Programs" / "LibreOffice" / "program" / "soffice.com",
-        Path(r"C:\Program Files\LibreOffice\program\soffice.com"),
-        Path("/Applications/LibreOffice.app/Contents/MacOS/soffice"),
-    ]:
-        if p.is_file():
-            return str(p)
-    return None
+            try:
+                out = subprocess.check_output([hit, "--version"], text=True, timeout=8).splitlines()
+                ver = out[0].split()[-1] if out else "unknown"
+            except Exception:
+                ver = "unknown"
+            return True, ver, hit
+        return False, None, None
 
 
 def check_windows_com(prog_id: str) -> bool:
@@ -110,15 +103,25 @@ def main() -> int:
         except Exception:
             opt_mods[pkg] = False
 
-    browser = check_browser()
+    pandoc_ok, pandoc_ver, _pandoc_path = check_pandoc_binary()
+    browser = find_browser()
     docx_renderers = {
         "microsoft_word_com": check_windows_com("Word.Application"),
         "wps_com": check_windows_com("KWps.Application") or check_windows_com("wps.Application"),
-        "libreoffice_headless": bool(check_libreoffice()),
+        "libreoffice_headless": bool(find_libreoffice()),
         "xml_static_fallback": True,
     }
     gpus = check_gpu()
-    ready = (not missing_req) and bool(browser)
+
+    fix_hints = []
+    if missing_req:
+        fix_hints.append(f"Install missing packages: pip install {' '.join(missing_req)}")
+    if not pandoc_ok:
+        fix_hints.append("Pandoc executable not found. Run: pip install --upgrade pypandoc-binary (or install pandoc on PATH)")
+    if not browser:
+        fix_hints.append("No Chromium/Edge/Chrome browser detected for headless PDF rendering.")
+
+    ready = (not missing_req) and pandoc_ok and bool(browser)
 
     report = {
         "status": "ok" if ready else "missing_dependencies",
@@ -126,6 +129,8 @@ def main() -> int:
         "python": sys.version.split()[0],
         "required_packages": mods,
         "missing_required_packages": missing_req,
+        "pandoc_binary_found": pandoc_ok,
+        "pandoc_version": pandoc_ver,
         "optional_packages": opt_mods,
         "headless_browser_found": bool(browser),
         "docx_qa_renderers": docx_renderers,
@@ -133,6 +138,7 @@ def main() -> int:
         "recommended_local_mode": (
             "B1 dual-model serial (check >=8GB VRAM)" if gpus else "Cloud Route A (or low-spec degraded)"
         ),
+        "fix_hints": fix_hints,
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if ready else 1

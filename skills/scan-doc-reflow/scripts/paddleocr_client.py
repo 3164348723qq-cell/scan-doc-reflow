@@ -4,6 +4,10 @@
 Reads token silently from PADDLEOCR_ACCESS_TOKEN, PADDLEOCR_ACCESS_TOKEN_FILE,
 --key-file, or ~/.config/scan-doc-reflow/secrets/PaddleOCR.txt (utf-8-sig).
 Never prints or logs the token.
+
+Outputs images to `image/` (aligned with references/folder-spec.md), retries
+transient polling/download errors with exponential backoff, and records any
+failed image downloads explicitly in metadata.json.
 """
 from __future__ import annotations
 
@@ -12,16 +16,17 @@ import json
 import os
 import sys
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
 
+SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+from _common import now_iso
+
 API_URL = "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs"
-
-
-def now_iso() -> str:
-    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
 def load_token(key_file_arg: str | None = None) -> str:
@@ -47,6 +52,24 @@ def headers_for(token: str) -> dict[str, str]:
     return {"Authorization": f"bearer {token}"}
 
 
+def get_with_retry(url: str, timeout: int = 60, retries: int = 3, headers: dict | None = None) -> requests.Response:
+    """GET with exponential backoff for transient network or 5xx/429 errors."""
+    last_err: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            r = requests.get(url, headers=headers, timeout=timeout)
+            if r.status_code in (429, 500, 502, 503, 504):
+                last_err = RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
+            else:
+                r.raise_for_status()
+                return r
+        except requests.RequestException as e:
+            last_err = e
+        if attempt < retries:
+            time.sleep(min(8, 2 ** (attempt - 1)))
+    raise RuntimeError(f"GET failed after {retries} attempts ({url}): {last_err}")
+
+
 def cmd_check(token: str) -> int:
     r = requests.get(f"{API_URL}/nonexistent-auth-probe", headers=headers_for(token), timeout=15)
     # 404 with code 11001 means auth succeeded and job lookup ran; 401/403 means bad token
@@ -63,12 +86,12 @@ def cmd_check(token: str) -> int:
 
 
 def download_results(result_payload: dict, outdir: Path) -> dict:
-    """Download JSONL/JSON results and extract per-page Markdown and images."""
+    """Download JSONL/JSON results and extract per-page Markdown and images into `image/`."""
     outdir.mkdir(parents=True, exist_ok=True)
     pages_dir = outdir / "pages"
-    images_dir = outdir / "images"
+    image_dir = outdir / "image"
     pages_dir.mkdir(parents=True, exist_ok=True)
-    images_dir.mkdir(parents=True, exist_ok=True)
+    image_dir.mkdir(parents=True, exist_ok=True)
 
     (outdir / "job_response.json").write_text(
         json.dumps(result_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -78,7 +101,6 @@ def download_results(result_payload: dict, outdir: Path) -> dict:
     result_url = data.get("resultUrl", {})
     jsonl_url = result_url.get("jsonUrl") if isinstance(result_url, dict) else None
     if not jsonl_url:
-        # Fallback keys
         for k in ("jsonUrl", "jsonlUrl", "resultUrl", "url"):
             v = data.get(k)
             if isinstance(v, str) and v.startswith("http"):
@@ -87,11 +109,11 @@ def download_results(result_payload: dict, outdir: Path) -> dict:
 
     page_markdowns = []
     downloaded_images = 0
+    failed_images: list[dict] = []
     raw_records = []
 
     if jsonl_url:
-        resp = requests.get(jsonl_url, timeout=120)
-        resp.raise_for_status()
+        resp = get_with_retry(jsonl_url, timeout=120, retries=3)
         (outdir / "paddleocr_raw.jsonl").write_bytes(resp.content)
         lines = [ln for ln in resp.text.splitlines() if ln.strip()]
         for line in lines:
@@ -106,19 +128,26 @@ def download_results(result_payload: dict, outdir: Path) -> dict:
                     md_obj = item.get("markdown", {})
                     md_text = md_obj.get("text", "") if isinstance(md_obj, dict) else str(md_obj)
                     md_images = md_obj.get("images", {}) if isinstance(md_obj, dict) else {}
-                    # Rewrite image URLs to local files
                     for img_rel, img_url in md_images.items():
                         if isinstance(img_url, str) and img_url.startswith("http"):
                             safe_name = f"p{page_idx:04d}_{Path(img_rel).name}"
-                            local_img = images_dir / safe_name
+                            local_img = image_dir / safe_name
                             try:
-                                ir = requests.get(img_url, timeout=60)
-                                ir.raise_for_status()
+                                ir = get_with_retry(img_url, timeout=60, retries=3)
                                 local_img.write_bytes(ir.content)
-                                md_text = md_text.replace(img_rel, f"images/{safe_name}")
+                                md_text = md_text.replace(img_rel, f"image/{safe_name}")
                                 downloaded_images += 1
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                failed_images.append({
+                                    "page": page_idx,
+                                    "img_rel": img_rel,
+                                    "error": str(exc)[:240],
+                                })
+                                print(
+                                    f"[WARN] p{page_idx:04d} failed to download image {img_rel}: {exc}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
                     (pages_dir / f"page_{page_idx:04d}.md").write_text(md_text, encoding="utf-8")
                     page_markdowns.append((page_idx, md_text))
 
@@ -132,6 +161,8 @@ def download_results(result_payload: dict, outdir: Path) -> dict:
     return {
         "pages_extracted": len(page_markdowns),
         "images_downloaded": downloaded_images,
+        "failed_image_count": len(failed_images),
+        "failed_images": failed_images,
         "jsonl_url_found": bool(jsonl_url),
     }
 
@@ -139,10 +170,40 @@ def download_results(result_payload: dict, outdir: Path) -> dict:
 def poll_job(token: str, job_id: str, outdir: Path, poll_sec: int = 5, max_wait_sec: int = 900) -> dict:
     t0 = time.time()
     url = f"{API_URL}/{job_id}"
+    consecutive_errors = 0
+    max_consecutive_errors = 6
+
     while True:
-        r = requests.get(url, headers=headers_for(token), timeout=30)
+        try:
+            r = requests.get(url, headers=headers_for(token), timeout=30)
+        except requests.RequestException as exc:
+            consecutive_errors += 1
+            print(
+                f"[poll warn {consecutive_errors}/{max_consecutive_errors}] transient network error: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            if consecutive_errors >= max_consecutive_errors:
+                raise RuntimeError(f"Poll aborted after {max_consecutive_errors} consecutive network errors: {exc}")
+            time.sleep(min(30, poll_sec * consecutive_errors))
+            continue
+
+        if r.status_code in (429, 500, 502, 503, 504):
+            consecutive_errors += 1
+            print(
+                f"[poll warn {consecutive_errors}/{max_consecutive_errors}] transient HTTP {r.status_code}",
+                file=sys.stderr,
+                flush=True,
+            )
+            if consecutive_errors >= max_consecutive_errors:
+                raise RuntimeError(f"Poll HTTP {r.status_code} persisted: {r.text[:300]}")
+            time.sleep(min(30, poll_sec * consecutive_errors))
+            continue
+
         if r.status_code != 200:
             raise RuntimeError(f"Poll HTTP {r.status_code}: {r.text[:300]}")
+
+        consecutive_errors = 0
         payload = r.json()
         data = payload.get("data", {})
         state = str(data.get("state") or data.get("status") or "").lower()

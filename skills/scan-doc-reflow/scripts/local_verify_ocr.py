@@ -3,59 +3,32 @@
 
 Verifies the endpoint is an official BF16 local OCR server (blocks Ollama GGUF
 port collisions), runs targeted local OCR on specified high-risk or sampled
-page images, compares against primary OCR Markdown, and logs per-page telemetry
-and diff audit records.
+page images (all formats from init_project.py in natural order), compares
+against primary OCR Markdown, and logs deduplicated telemetry and diff records.
 """
 from __future__ import annotations
 
 import argparse
-import base64
 import difflib
 import json
 import re
 import sys
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
+
+SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+from _common import encode_image_for_vlm, list_source_images, now_iso, verify_local_openai_server
 
 DEFAULT_PROMPT = (
     "请逐字逐行准确识别图片中的所有手写/印刷文字、数学公式和表格，输出为 Markdown。"
     "公式用 LaTeX（行内用 $...$，独立公式用 $$...$$）；图画或架构图位置标注 [FIGURE: 简短说明]；"
     "确实模糊无法唯一辨认的个别字词标注 [[UNCERTAIN: 猜测]]，不要凭空编造，不要输出纸张页眉日期栏。"
 )
-
-
-def now_iso() -> str:
-    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-
-
-def verify_official_local_ocr(base_url: str, expected_model: str = "model") -> dict:
-    """Confirm server is official BF16 local OCR server and NOT Ollama."""
-    root = base_url.rstrip("/")
-    if root.endswith("/v1"):
-        root = root[:-3]
-
-    # 1. Ollama exposes /api/tags; reject accidental Ollama port collisions
-    try:
-        r_ol = requests.get(f"{root}/api/tags", timeout=3)
-        if r_ol.status_code == 200 and "models" in r_ol.text:
-            sys.exit(f"[ERROR] Port {root} is serving Ollama! Official BF16 local OCR server is required; quantized Ollama GGUF is forbidden.")
-    except requests.RequestException:
-        pass
-
-    try:
-        r_m = requests.get(f"{root}/v1/models", timeout=5)
-        r_m.raise_for_status()
-        data = r_m.json()
-    except Exception as e:
-        sys.exit(f"[ERROR] Cannot reach local OCR verifier at {root}/v1/models: {e}")
-
-    model_ids = [m.get("id") for m in data.get("data", []) if isinstance(m, dict)]
-    if expected_model not in model_ids:
-        sys.exit(f"[ERROR] Expected model '{expected_model}' not found in {model_ids}. Refusing to proceed.")
-    return {"base_url": f"{root}/v1", "models": model_ids}
 
 
 def normalize_for_diff(text: str) -> str:
@@ -67,9 +40,7 @@ def normalize_for_diff(text: str) -> str:
 
 
 def ocr_image(base_url: str, model: str, image_path: Path, prompt: str, max_tokens: int = 2048) -> tuple[str, dict]:
-    suffix = image_path.suffix.lower().lstrip(".") or "jpeg"
-    mime = "jpeg" if suffix in ("jpg", "jpeg") else suffix
-    b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
+    mime, b64 = encode_image_for_vlm(image_path)
     payload = {
         "model": model,
         "messages": [{
@@ -98,12 +69,28 @@ def ocr_image(base_url: str, model: str, image_path: Path, prompt: str, max_toke
     }
 
 
+def load_recorded_pages(jsonl_path: Path) -> set[int]:
+    pages: set[int] = set()
+    if not jsonl_path.is_file():
+        return pages
+    for ln in jsonl_path.read_text(encoding="utf-8").splitlines():
+        if not ln.strip():
+            continue
+        try:
+            obj = json.loads(ln)
+            if isinstance(obj.get("pdf_page"), int):
+                pages.add(obj["pdf_page"])
+        except Exception:
+            continue
+    return pages
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Local official lightweight OCR cross-verification runner.")
     parser.add_argument("--base-url", default="http://127.0.0.1:11434/v1", help="Local verifier OpenAI-compatible URL")
     parser.add_argument("--model", default="model", help="Expected model ID")
     parser.add_argument("--engine-label", default="local-bf16-verifier", help="Engine label recorded in telemetry/summary")
-    parser.add_argument("--images-dir", required=True, help="Directory with page-XXXX.{jpg,jpeg,png}")
+    parser.add_argument("--images-dir", required=True, help="Directory with page images")
     parser.add_argument("--primary-pages-dir", "--cloud-pages-dir", dest="primary_pages_dir", required=True,
                         help="Directory with primary OCR page_XXXX.md (cloud or local primary engine)")
     parser.add_argument("--primary-label", default="primary", help="Label for primary OCR source (e.g. cloud-paddleocr or local-paddleocr-vl)")
@@ -112,7 +99,7 @@ def main() -> int:
     parser.add_argument("--max-tokens", type=int, default=2048)
     args = parser.parse_args()
 
-    info = verify_official_local_ocr(args.base_url, args.model)
+    info = verify_local_openai_server(args.base_url, args.model, "Local OCR verifier")
     print(f"[verified] Official local OCR verifier ready: {info}", flush=True)
 
     img_dir = Path(args.images_dir)
@@ -121,10 +108,7 @@ def main() -> int:
     raw_dir = outdir / "raw_by_page"
     raw_dir.mkdir(parents=True, exist_ok=True)
 
-    all_imgs = sorted(
-        [p for p in img_dir.iterdir() if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png")],
-        key=lambda p: p.name,
-    )
+    all_imgs = list_source_images(img_dir)
     if args.pages.lower() == "all":
         selected = list(range(1, len(all_imgs) + 1))
     else:
@@ -132,6 +116,7 @@ def main() -> int:
 
     telem_path = outdir / "verifier_telemetry.jsonl"
     diff_path = outdir / "diff_audit.jsonl"
+    recorded_diff_pages = load_recorded_pages(diff_path)
     summary_rows = []
 
     for pno in selected:
@@ -139,6 +124,7 @@ def main() -> int:
             continue
         img_path = all_imgs[pno - 1]
         out_md = raw_dir / f"page_{pno:04d}.md"
+        freshly_run = False
         if out_md.is_file() and out_md.stat().st_size > 0:
             v_text = out_md.read_text(encoding="utf-8")
             stats = {"elapsed_sec": 0.0, "finish_reason": "cached", "prompt_tokens": None, "completion_tokens": None}
@@ -147,6 +133,7 @@ def main() -> int:
             print(f"[p{pno:02d}] running local verifier on {img_path.name} ...", flush=True)
             v_text, stats = ocr_image(info["base_url"], args.model, img_path, DEFAULT_PROMPT, args.max_tokens)
             out_md.write_text(v_text, encoding="utf-8")
+            freshly_run = True
             print(f"[p{pno:02d}] done in {stats['elapsed_sec']}s ({len(v_text)} chars, finish={stats['finish_reason']})", flush=True)
 
         primary_md_path = primary_dir / f"page_{pno:04d}.md"
@@ -170,10 +157,14 @@ def main() -> int:
             "verifier_uncertain_count": len(uncertain_hits),
             "needs_visual_check": sim < 0.75 or bool(uncertain_hits) or stats.get("finish_reason") == "length",
         }
-        with telem_path.open("a", encoding="utf-8") as tf:
-            tf.write(json.dumps(t_rec, ensure_ascii=False) + "\n")
-        with diff_path.open("a", encoding="utf-8") as df:
-            df.write(json.dumps(d_rec, ensure_ascii=False) + "\n")
+        # Avoid appending duplicate cached rows on resume
+        if freshly_run:
+            with telem_path.open("a", encoding="utf-8") as tf:
+                tf.write(json.dumps(t_rec, ensure_ascii=False) + "\n")
+        if freshly_run or pno not in recorded_diff_pages:
+            with diff_path.open("a", encoding="utf-8") as df:
+                df.write(json.dumps(d_rec, ensure_ascii=False) + "\n")
+            recorded_diff_pages.add(pno)
         summary_rows.append(d_rec)
 
     (outdir / "verification_summary.json").write_text(

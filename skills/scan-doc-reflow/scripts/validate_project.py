@@ -7,20 +7,24 @@ and returns exit code 0 (PASS) or 1 (FAIL) with actionable fix hints.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import re
+import sys
 from pathlib import Path
+
+SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+from _common import sha256_file
 
 FORBIDDEN_DIRS = {"assets", "images", "pictures", "pdf", "docx", "html", "json"}
 
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for ch in iter(lambda: f.read(1 << 20), b""):
-            h.update(ch)
-    return h.hexdigest()
+# Detects Windows drive paths (C:\..., E:/...) and macOS/Linux user home paths (/Users/..., /home/...)
+# without falsely matching URLs like https://example.com/home/page.
+ABS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[A-Za-z]:(?:\\\\|/)|(?<![A-Za-z0-9_.:])/(?:Users|home)/[^/\s\"'\\]+"
+)
 
 
 def verify_sha256sums(sums_file: Path) -> list[str]:
@@ -65,8 +69,16 @@ def main() -> int:
     src_dir = root / "00_原始扫描件"
     src_manifest_p = src_dir / "source_manifest.json"
     src_sums_p = src_dir / "SHA256SUMS.txt"
+    source_book_title = None
     if not src_manifest_p.is_file():
         errors.append("Missing 00_原始扫描件/source_manifest.json")
+    else:
+        try:
+            sm = json.loads(src_manifest_p.read_text(encoding="utf-8"))
+            source_book_title = sm.get("book_title")
+        except Exception as e:
+            errors.append(f"Invalid JSON in source_manifest.json: {e}")
+
     if not src_sums_p.is_file():
         errors.append("Missing 00_原始扫描件/SHA256SUMS.txt")
     else:
@@ -75,12 +87,14 @@ def main() -> int:
     # 3. Project manifest & route isolation
     pm_p = root / "01_工程" / "00_共享" / "project_manifest.json"
     route = None
+    manifest_book_name = None
     if not pm_p.is_file():
         errors.append("Missing 01_工程/00_共享/project_manifest.json")
     else:
         try:
             pm = json.loads(pm_p.read_text(encoding="utf-8"))
             route = pm.get("route", {}).get("ocr_route")
+            manifest_book_name = pm.get("book", {}).get("basename")
         except Exception as e:
             errors.append(f"Invalid JSON in project_manifest.json: {e}")
 
@@ -97,7 +111,6 @@ def main() -> int:
             continue
         for sub in sd.rglob("*"):
             if sub.is_dir() and sub.name.lower() in FORBIDDEN_DIRS:
-                # Ignore inside 改版记录/preview if any benign name, still forbid assets/json wrappers
                 errors.append(f"Forbidden directory found: {sub.relative_to(root).as_posix()}")
 
     # 5. JSON parse + zero absolute path hardcoding check (excluding byproducts/)
@@ -111,13 +124,13 @@ def main() -> int:
         except Exception as e:
             errors.append(f"Invalid JSON ({rel}): {e}")
             continue
-        if re.search(r"[A-Za-z]:\\\\|[A-Za-z]:/", raw):
+        if ABS_PATH_RE.search(raw):
             errors.append(f"Absolute path leak in manifest: {rel}")
 
-    # 6. Delivery-stage checks
+    # 6. Delivery-stage checks (prefer book.basename from project_manifest.json)
+    book = (manifest_book_name or source_book_title or root.name).strip()
     if args.stage == "delivery":
         deliv = root / "05_最终交付"
-        book = root.name
         for f in [f"{book}.pdf", f"{book}.docx", f"{book}.html", f"{book}.json", "delivery_manifest.json", "SHA256SUMS.txt"]:
             if not (deliv / f).is_file():
                 errors.append(f"Missing final deliverable: 05_最终交付/{f}")
@@ -141,6 +154,7 @@ def main() -> int:
     print(json.dumps({
         "status": status,
         "project": root.name,
+        "book": book,
         "stage": args.stage,
         "route": route,
         "error_count": len(errors),

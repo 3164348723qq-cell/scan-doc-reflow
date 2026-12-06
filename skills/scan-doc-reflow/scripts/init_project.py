@@ -2,69 +2,34 @@
 """Reusable project initializer for textbook/notes OCR reflow projects.
 
 Supports both PDF files and image folders (natural sort + EXIF orientation fix
-+ lossless PDF assembly). All manifest paths are stored relative to project root.
++ transparent-PNG white compositing + lossless PDF assembly). All manifest paths
+are stored relative to project root.
 """
 from __future__ import annotations
 
 import argparse
-import hashlib
 import io
 import json
-import re
 import shutil
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
 
 import pymupdf
 from PIL import Image, ImageOps
 
-IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+from _common import composite_on_white_rgb, list_source_images, now_iso, sha256_file
 
 
-def now_iso() -> str:
-    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+def build_lossless_pdf_from_images(images: list[Path], out_pdf: Path) -> list[dict]:
+    """Pack images into a PDF without re-compressing upright JPEGs.
 
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def natural_sort_key(path: Path) -> tuple:
-    """Sort naturally: `dl.jpeg` < `dl (1).jpeg` < `dl (2).jpeg` < `dl (10).jpeg`."""
-    stem = path.stem
-    # Special handling for browser download pattern: "name" vs "name (N)"
-    m = re.match(r"^(.*?)\s*\((\d+)\)$", stem)
-    if m:
-        base, num = m.group(1).strip().lower(), int(m.group(2))
-        return (base, 1, num, path.suffix.lower())
-    parts = re.split(r"(\d+)", stem.lower())
-    key_parts = [int(p) if p.isdigit() else p for p in parts]
-    return (stem.lower(), 0, key_parts, path.suffix.lower())
-
-
-def list_source_images(folder: Path) -> list[Path]:
-    imgs = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS]
-    # Check if browser "name" + "name (N)" pattern dominates
-    bases = set()
-    for p in imgs:
-        m = re.match(r"^(.*?)\s*\((\d+)\)$", p.stem)
-        bases.add(m.group(1).strip().lower() if m else p.stem.lower())
-    if len(bases) == 1 and len(imgs) > 1:
-        imgs.sort(key=natural_sort_key)
-    else:
-        def general_nat(p: Path):
-            return [int(x) if x.isdigit() else x.lower() for x in re.split(r"(\d+)", p.name)]
-        imgs.sort(key=general_nat)
-    return imgs
-
-
-def build_lossless_pdf_from_images(images: list[Path], out_pdf: Path, dpi: float = 200.0) -> list[dict]:
-    """Pack images into a PDF without re-compressing upright JPEGs."""
+    Images with transparency (RGBA/LA/palette alpha) are composited onto a pure
+    white background before RGB conversion so transparent PNGs never turn black.
+    """
     doc = pymupdf.open()
     page_records = []
     for idx, img_path in enumerate(images, 1):
@@ -74,17 +39,19 @@ def build_lossless_pdf_from_images(images: list[Path], out_pdf: Path, dpi: float
             needs_transpose = orient not in (None, 1)
             if needs_transpose:
                 fixed = ImageOps.exif_transpose(im)
-                w, h = fixed.size
+                rgb = composite_on_white_rgb(fixed)
+                w, h = rgb.size
                 buf = io.BytesIO()
-                fixed.convert("RGB").save(buf, format="JPEG", quality=95)
+                rgb.save(buf, format="JPEG", quality=95)
                 img_bytes = buf.getvalue()
             else:
                 w, h = orig_w, orig_h
                 if img_path.suffix.lower() in (".jpg", ".jpeg"):
                     img_bytes = img_path.read_bytes()
                 else:
+                    rgb = composite_on_white_rgb(im)
                     buf = io.BytesIO()
-                    im.convert("RGB").save(buf, format="PNG")
+                    rgb.save(buf, format="PNG")
                     img_bytes = buf.getvalue()
 
         # Fit page dimensions in points preserving aspect ratio (standard A4 width 595.28pt)
@@ -133,7 +100,7 @@ def main() -> int:
     if root.exists() and any(root.iterdir()) and not args.force:
         sys.exit(f"[ERROR] Target directory already exists and is non-empty: {root} (use --force to override)")
 
-    # Core top-level structure (new v2 consensus numbering)
+    # Core top-level structure (v2 consensus numbering)
     d_source = root / "00_原始扫描件"
     d_eng = root / "01_工程"
     d_shared = d_eng / "00_共享"
@@ -182,7 +149,6 @@ def main() -> int:
                 sys.exit(f"[ERROR] Image SHA-256 mismatch: {img.name}")
             copied_imgs.append(dst_path)
         image_records = build_lossless_pdf_from_images(copied_imgs, locked_pdf)
-        # Preserve original filenames in manifest records
         for rec, orig_img, copied in zip(image_records, imgs, copied_imgs):
             rec["original_filename"] = orig_img.name
             rec["locked_rel_path"] = f"00_原始扫描件/raw_images/{copied.name}"

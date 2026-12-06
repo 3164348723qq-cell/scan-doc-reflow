@@ -3,53 +3,59 @@
 
 Features:
   - Verifies endpoint is local PaddleOCR-VL server (blocks Ollama port collisions).
-  - Runs per-page OCR with resume support.
-  - Performs pre-write mechanical checks (truncation, runaway repetition, odd $, unbalanced \\begin/\\end)
-    and automatically retries once with mild sampling temperature if an anomaly is detected.
-  - Writes raw_by_page/page_XXXX.md, telemetry JSONL, and local_ocr_summary.json.
+  - Supports all image formats from init_project.py in natural order with resume support.
+  - Performs linear-time pre-write mechanical checks (truncation, runaway repetition
+    without Markdown table false positives, odd $, unbalanced \\begin/\\end) and
+    automatically retries once with mild sampling + repetition_penalty.
+  - Writes raw_by_page/page_XXXX.md, deduplicated telemetry JSONL, and local_ocr_summary.json.
 """
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import re
 import sys
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
 
+SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
 
-def now_iso() -> str:
-    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+from _common import encode_image_for_vlm, list_source_images, now_iso, verify_local_openai_server
+
+TABLE_RULE_LINE_RE = re.compile(r"^[\s|:=\-_*+]+$")
 
 
-def verify_paddleocr_local(base_url: str, expected_model: str = "PaddleOCR-VL-1.6") -> dict:
-    root = base_url.rstrip("/")
-    if root.endswith("/v1"):
-        root = root[:-3]
+def has_runaway_substring_loop(text: str, min_period: int = 10, max_period: int = 80, min_repeats: int = 5) -> bool:
+    """Linear-time, zero-backtracking detector for consecutive repeating substrings.
 
-    # Guard against accidental Ollama collision
-    try:
-        r_ol = requests.get(f"{root}/api/tags", timeout=3)
-        if r_ol.status_code == 200 and "models" in r_ol.text:
-            sys.exit(f"[ERROR] Port {root} is serving Ollama! Local PaddleOCR-VL BF16 server is required.")
-    except requests.RequestException:
-        pass
+    Filters out Markdown table separator rows and decorative rules first so wide
+    tables (e.g. `|---|---|---|---|`) never trigger false-positive retries.
+    """
+    filtered_lines = [ln for ln in text.splitlines() if ln.strip() and not TABLE_RULE_LINE_RE.match(ln)]
+    cleaned = "\n".join(filtered_lines)
+    n = len(cleaned)
+    if n < min_period * min_repeats:
+        return False
 
-    try:
-        r_m = requests.get(f"{root}/v1/models", timeout=5)
-        r_m.raise_for_status()
-        data = r_m.json()
-    except Exception as e:
-        sys.exit(f"[ERROR] Cannot reach local PaddleOCR-VL at {root}/v1/models: {e}")
-
-    model_ids = [m.get("id") for m in data.get("data", []) if isinstance(m, dict)]
-    if expected_model not in model_ids:
-        sys.exit(f"[ERROR] Expected model '{expected_model}' not found in {model_ids}. Refusing to proceed.")
-    return {"base_url": f"{root}/v1", "models": model_ids}
+    # Stepping by min_period guarantees landing inside the first period of any
+    # >= min_repeats consecutive repeat, leaving >= (min_repeats - 1) full copies.
+    needed_copies = min_repeats - 1
+    for i in range(0, n - min_period * needed_copies, min_period):
+        max_p = min(max_period, (n - i) // needed_copies)
+        for p in range(min_period, max_p + 1):
+            chunk = cleaned[i : i + p]
+            if cleaned[i + p : i + 2 * p] != chunk:
+                continue
+            # Ignore whitespace/punctuation-only padding chunks
+            if sum(ch.isalnum() for ch in chunk) < 4:
+                continue
+            if all(cleaned[i + k * p : i + (k + 1) * p] == chunk for k in range(2, needed_copies)):
+                return True
+    return False
 
 
 def check_mechanical_anomalies(text: str, finish_reason: str | None) -> list[str]:
@@ -61,13 +67,13 @@ def check_mechanical_anomalies(text: str, finish_reason: str | None) -> list[str
     if len(stripped) < 20:
         issues.append("too_short")
 
-    # Detect runaway repetition (repeated chunks or excessive repeated lines)
-    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    # Detect runaway repetition (line uniqueness excluding table rules + sliding-window loop)
+    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip() and not TABLE_RULE_LINE_RE.match(ln)]
     if len(lines) >= 12:
         unique_ratio = len(set(lines)) / len(lines)
         if unique_ratio < 0.35:
             issues.append(f"low_line_uniqueness({unique_ratio:.2f})")
-    if re.search(r"(.{10,80})\1{4,}", stripped):
+    if has_runaway_substring_loop(stripped):
         issues.append("runaway_substring_loop")
 
     # Check single-line odd unescaped $ (excluding $$ blocks)
@@ -99,9 +105,7 @@ def ocr_image(
     top_p: float = 1.0,
     repetition_penalty: float | None = None,
 ) -> tuple[str, dict]:
-    suffix = image_path.suffix.lower().lstrip(".") or "jpeg"
-    mime = "jpeg" if suffix in ("jpg", "jpeg") else suffix
-    b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
+    mime, b64 = encode_image_for_vlm(image_path)
     payload = {
         "model": model,
         "messages": [{
@@ -139,7 +143,7 @@ def main() -> int:
     ap.add_argument("--base-url", default="http://127.0.0.1:11435/v1", help="Local PaddleOCR-VL OpenAI-compatible URL")
     ap.add_argument("--model", default="PaddleOCR-VL-1.6", help="Expected model ID")
     ap.add_argument("--task", default="OCR:", help="Official PaddleOCR-VL task prompt (e.g. 'OCR:', 'Table Recognition:')")
-    ap.add_argument("--images-dir", required=True, help="Directory with page-XXXX.{jpg,jpeg,png}")
+    ap.add_argument("--images-dir", required=True, help="Directory with page images")
     ap.add_argument("--outdir", required=True, help="Output dir (e.g. 01_工程/02_全书/02_本地OCR)")
     ap.add_argument("--pages", default="all", help="Comma-separated 1-based page numbers, or 'all'")
     ap.add_argument("--max-tokens", type=int, default=4096)
@@ -148,7 +152,7 @@ def main() -> int:
     ap.add_argument("--force", action="store_true", help="Re-run pages even if cached output exists")
     args = ap.parse_args()
 
-    info = verify_paddleocr_local(args.base_url, args.model)
+    info = verify_local_openai_server(args.base_url, args.model, "Local PaddleOCR-VL")
     print(f"[verified] Local PaddleOCR-VL ready: {info}", flush=True)
 
     img_dir = Path(args.images_dir)
@@ -156,10 +160,7 @@ def main() -> int:
     raw_dir = outdir / "raw_by_page"
     raw_dir.mkdir(parents=True, exist_ok=True)
 
-    all_imgs = sorted(
-        [p for p in img_dir.iterdir() if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png")],
-        key=lambda p: p.name,
-    )
+    all_imgs = list_source_images(img_dir)
     if args.pages.lower() == "all":
         selected = list(range(1, len(all_imgs) + 1))
     else:
@@ -235,9 +236,10 @@ def main() -> int:
                 f"finish={stats['finish_reason']}, anomalies={issues})",
                 flush=True,
             )
+            # Only append freshly executed pages to JSONL to avoid duplicate resume logs
+            with telem_path.open("a", encoding="utf-8") as tf:
+                tf.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
-        with telem_path.open("a", encoding="utf-8") as tf:
-            tf.write(json.dumps(rec, ensure_ascii=False) + "\n")
         rows.append(rec)
 
     summary = {

@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Shared utilities for scan-doc-reflow scripts.
+
+Centralizes cross-platform path detection (Edge/Chrome/LibreOffice),
+SHA-256 hashing, image discovery & natural sorting, RGBA white-background
+compositing, VLM-safe image encoding, and Ollama collision guards.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import re
+import shutil
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+
+BROWSER_CANDIDATES = [
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+]
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def natural_sort_key(path: Path) -> tuple:
+    """Sort naturally: `dl.jpeg` < `dl (1).jpeg` < `dl (2).jpeg` < `dl (10).jpeg`."""
+    stem = path.stem
+    m = re.match(r"^(.*?)\s*\((\d+)\)$", stem)
+    if m:
+        base, num = m.group(1).strip().lower(), int(m.group(2))
+        return (base, 1, num, path.suffix.lower())
+    parts = re.split(r"(\d+)", stem.lower())
+    key_parts = [int(p) if p.isdigit() else p for p in parts]
+    return (stem.lower(), 0, key_parts, path.suffix.lower())
+
+
+def list_source_images(folder: Path) -> list[Path]:
+    """List supported images in natural order (consistent across init & OCR runners)."""
+    imgs = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS]
+    bases = set()
+    for p in imgs:
+        m = re.match(r"^(.*?)\s*\((\d+)\)$", p.stem)
+        bases.add(m.group(1).strip().lower() if m else p.stem.lower())
+    if len(bases) == 1 and len(imgs) > 1:
+        imgs.sort(key=natural_sort_key)
+    else:
+        def general_nat(p: Path):
+            return [int(x) if x.isdigit() else x.lower() for x in re.split(r"(\d+)", p.name)]
+        imgs.sort(key=general_nat)
+    return imgs
+
+
+def find_browser() -> str | None:
+    for p in BROWSER_CANDIDATES:
+        if Path(p).is_file():
+            return p
+    for cmd in ("msedge", "google-chrome", "chromium", "chromium-browser", "chrome"):
+        hit = shutil.which(cmd)
+        if hit:
+            return hit
+    return None
+
+
+def find_libreoffice() -> str | None:
+    for cmd in ("soffice.com", "soffice", "libreoffice"):
+        hit = shutil.which(cmd)
+        if hit:
+            return hit
+    candidates = [
+        Path.home() / "AppData" / "Local" / "Programs" / "LibreOffice" / "program" / "soffice.com",
+        Path(r"C:\Program Files\LibreOffice\program\soffice.com"),
+        Path(r"C:\Program Files (x86)\LibreOffice\program\soffice.com"),
+        Path("/Applications/LibreOffice.app/Contents/MacOS/soffice"),
+    ]
+    for p in candidates:
+        if p.is_file():
+            return str(p)
+    return None
+
+
+def composite_on_white_rgb(im):
+    """Convert any PIL Image to RGB, compositing transparency onto pure white."""
+    from PIL import Image
+
+    has_alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)
+    if has_alpha:
+        rgba = im.convert("RGBA")
+        bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        return Image.alpha_composite(bg, rgba).convert("RGB")
+    if im.mode != "RGB":
+        return im.convert("RGB")
+    return im
+
+
+def encode_image_for_vlm(image_path: Path) -> tuple[str, str]:
+    """Return (mime_subtype, base64_ascii) safe for OpenAI-compatible VLM APIs.
+
+    Directly streams JPEG/PNG/WEBP; transcodes BMP/TIFF to RGB PNG in memory
+    (with white background compositing) so inference servers never reject them.
+    """
+    ext = image_path.suffix.lower()
+    if ext in (".jpg", ".jpeg"):
+        return "jpeg", base64.b64encode(image_path.read_bytes()).decode("ascii")
+    if ext == ".png":
+        return "png", base64.b64encode(image_path.read_bytes()).decode("ascii")
+    if ext == ".webp":
+        return "webp", base64.b64encode(image_path.read_bytes()).decode("ascii")
+
+    from PIL import Image, ImageOps
+
+    with Image.open(image_path) as im:
+        fixed = ImageOps.exif_transpose(im)
+        rgb = composite_on_white_rgb(fixed)
+        buf = io.BytesIO()
+        rgb.save(buf, format="PNG")
+        return "png", base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def verify_local_openai_server(base_url: str, expected_model: str, server_label: str) -> dict:
+    """Verify local OpenAI-compatible BF16 OCR server and block Ollama port collisions."""
+    import requests
+
+    root = base_url.rstrip("/")
+    if root.endswith("/v1"):
+        root = root[:-3]
+
+    # Ollama exposes /api/tags; reject accidental Ollama port collisions
+    try:
+        r_ol = requests.get(f"{root}/api/tags", timeout=3)
+        if r_ol.status_code == 200 and "models" in r_ol.text:
+            sys.exit(
+                f"[ERROR] Port {root} is serving Ollama! {server_label} official BF16 server is required; "
+                "quantized Ollama GGUF is forbidden."
+            )
+    except requests.RequestException:
+        pass
+
+    try:
+        r_m = requests.get(f"{root}/v1/models", timeout=5)
+        r_m.raise_for_status()
+        data = r_m.json()
+    except Exception as e:
+        sys.exit(f"[ERROR] Cannot reach {server_label} at {root}/v1/models: {e}")
+
+    model_ids = [m.get("id") for m in data.get("data", []) if isinstance(m, dict)]
+    if expected_model not in model_ids:
+        sys.exit(f"[ERROR] Expected model '{expected_model}' not found in {model_ids}. Refusing to proceed.")
+    return {"base_url": f"{root}/v1", "models": model_ids}

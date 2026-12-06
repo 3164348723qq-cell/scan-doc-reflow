@@ -124,7 +124,8 @@ scan-doc-reflow/
     │   ├── route-a-cloud.md                   # 云端多路线接入与重排执行规范
     │   └── route-b-local.md                   # 纯本地 OCR 扫描重排指南（B1/B2）
     └── scripts/
-        ├── preflight.py                       # 一键环境与硬件体检
+        ├── _common.py                         # 跨脚本共享工具（路径探测、自然排序、白底合成、防碰撞）
+        ├── preflight.py                       # 一键环境、Pandoc 二进制与硬件体检
         ├── init_project.py                    # 建项锁源（支持 PDF + 图片文件夹、A/B1/B2）
         ├── paddleocr_client.py                # 云端 PaddleOCR-VL 异步客户端
         ├── paddleocr_vl_local.py              # 本地 PaddleOCR-VL 客户端（含防复读重试）
