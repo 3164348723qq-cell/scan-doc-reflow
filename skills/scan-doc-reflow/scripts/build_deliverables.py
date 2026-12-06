@@ -1,26 +1,28 @@
 #!/usr/bin/env python3
 """Reusable 5-format deliverable builder (MD+image, self-contained HTML, PDF, DOCX, JSON).
 
-- Embeds vector SVGs cleanly in Markdown/HTML/PDF.
-- Uses pre-rendered high-DPI PNG counterparts for DOCX so Word and WPS display diagrams crisply.
+- Embeds vector SVGs cleanly in Markdown/HTML/PDF (with full HTML escaping & MIME support).
+- Uses pre-rendered high-DPI PNG counterparts for DOCX, falling back to on-the-fly PyMuPDF
+  SVG rasterization if a PNG counterpart is missing so Word/WPS never lose illustrations.
 - Converts LaTeX math via Pandoc (--mathml for offline HTML/PDF, native OMML for DOCX).
-- Runs mechanical QA (literal $, literal \\frac, OMML count, missing images, PDF/DOCX render checks).
+- Builds accurate monotonic PDF TOC bookmarks and safe DOCX XML styles.
+- Runs mechanical QA + 4-tier adaptive DOCX render QA (Word COM -> WPS COM -> LibreOffice -> XML).
 """
 from __future__ import annotations
 
 import argparse
 import base64
-import hashlib
+import html
 import json
 import os
 import platform
 import re
 import shutil
 import subprocess
-from datetime import datetime, timezone
+import sys
+import zipfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
-import zipfile
 
 import pymupdf
 import pypandoc
@@ -30,14 +32,21 @@ from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
 from docx.shared import Inches, Mm, Pt, RGBColor
 
-BROWSER_CANDIDATES = [
-    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-]
+SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+from _common import find_browser, find_libreoffice, now_iso
+
+MIME_MAP = {
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+}
 
 BOOK_CSS = r"""
 @page {
@@ -187,29 +196,6 @@ math { font-size: 10.5pt; }
 """
 
 
-def now_iso() -> str:
-    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for ch in iter(lambda: f.read(1 << 20), b""):
-            h.update(ch)
-    return h.hexdigest()
-
-
-def find_browser() -> str:
-    for p in BROWSER_CANDIDATES:
-        if Path(p).is_file():
-            return p
-    for cmd in ("msedge", "google-chrome", "chromium", "chromium-browser", "chrome"):
-        hit = shutil.which(cmd)
-        if hit:
-            return hit
-    raise FileNotFoundError("Neither Edge nor Chrome/Chromium found for PDF rendering.")
-
-
 def scan_isolated_math_operators(md_text: str) -> list[dict]:
     """Static check for inline $...$ starting with binary/relation operators that trigger StarMath '¿'."""
     warnings = []
@@ -221,37 +207,69 @@ def scan_isolated_math_operators(md_text: str) -> list[dict]:
     return warnings
 
 
-def find_libreoffice() -> str | None:
-    for cmd in ("soffice.com", "soffice", "libreoffice"):
-        hit = shutil.which(cmd)
-        if hit:
-            return hit
-    candidates = [
-        Path.home() / "AppData" / "Local" / "Programs" / "LibreOffice" / "program" / "soffice.com",
-        Path(r"C:\Program Files\LibreOffice\program\soffice.com"),
-        Path(r"C:\Program Files (x86)\LibreOffice\program\soffice.com"),
-        Path("/Applications/LibreOffice.app/Contents/MacOS/soffice"),
-    ]
-    for p in candidates:
-        if p.is_file():
-            return str(p)
-    return None
+def _snapshot_windows_pids(proc_names: list[str]) -> set[int]:
+    if platform.system() != "Windows" or not proc_names:
+        return set()
+    names_lit = ",".join(f"'{n}'" for n in proc_names)
+    cmd = f"Get-Process -Name @({names_lit}) -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id"
+    try:
+        out = subprocess.check_output(["powershell", "-NoProfile", "-Command", cmd], text=True, timeout=8)
+        return {int(x.strip()) for x in out.splitlines() if x.strip().isdigit()}
+    except Exception:
+        return set()
+
+
+def _cleanup_new_headless_pids(proc_names: list[str], before_pids: set[int]) -> list[int]:
+    """Safely terminate ONLY newly spawned headless COM processes (MainWindowHandle == 0).
+
+    Never touches any pre-existing user Word/WPS process or visible user document window.
+    """
+    if platform.system() != "Windows" or not proc_names:
+        return []
+    after_pids = _snapshot_windows_pids(proc_names)
+    new_pids = sorted(after_pids - before_pids)
+    if not new_pids:
+        return []
+    killed: list[int] = []
+    for pid in new_pids:
+        cmd = (
+            f"$p = Get-Process -Id {pid} -ErrorAction SilentlyContinue; "
+            "if ($p -and [int64]$p.MainWindowHandle -eq 0) { "
+            "  Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; 'KILLED' "
+            "}"
+        )
+        try:
+            out = subprocess.check_output(["powershell", "-NoProfile", "-Command", cmd], text=True, timeout=8).strip()
+            if out == "KILLED":
+                killed.append(pid)
+        except Exception:
+            continue
+    return killed
 
 
 def _export_docx_via_windows_com(docx_path: Path, out_pdf: Path, prog_id: str, timeout_sec: int = 60) -> tuple[bool, str]:
+    """Export DOCX to PDF via Word/WPS COM using environment variables (immune to quotes/$ in paths)."""
+    proc_names = ["WINWORD"] if prog_id == "Word.Application" else ["wps", "wpsoffice"]
+    before_pids = _snapshot_windows_pids(proc_names)
+
     ps_script = (
         "$ErrorActionPreference='Stop'; "
-        f"$app = New-Object -ComObject '{prog_id}'; "
+        "$app = New-Object -ComObject $env:SDR_PROG_ID; "
         "$app.Visible = $false; "
         "try { $app.DisplayAlerts = 0 } catch {}; "
         "try { "
-        f"  $doc = $app.Documents.Open('{str(docx_path)}', $false, $true); "
-        f"  $doc.ExportAsFixedFormat('{str(out_pdf)}', 17); "
+        "  $doc = $app.Documents.Open($env:SDR_DOCX_PATH, $false, $true); "
+        "  $doc.ExportAsFixedFormat($env:SDR_PDF_PATH, 17); "
         "  $doc.Close($false); "
         "} finally { "
         "  try { $app.Quit($false) } catch { try { $app.Quit() } catch {} } "
         "}"
     )
+    env = os.environ.copy()
+    env["SDR_PROG_ID"] = prog_id
+    env["SDR_DOCX_PATH"] = str(docx_path)
+    env["SDR_PDF_PATH"] = str(out_pdf)
+
     try:
         subprocess.run(
             ["powershell", "-NoProfile", "-Command", ps_script],
@@ -260,10 +278,13 @@ def _export_docx_via_windows_com(docx_path: Path, out_pdf: Path, prog_id: str, t
             stderr=subprocess.PIPE,
             text=True,
             timeout=timeout_sec,
+            env=env,
         )
         return out_pdf.is_file() and out_pdf.stat().st_size > 0, "ok"
     except subprocess.TimeoutExpired:
-        return False, f"{prog_id} timed out after {timeout_sec}s"
+        cleaned = _cleanup_new_headless_pids(proc_names, before_pids)
+        extra = f" (cleaned headless PIDs: {cleaned})" if cleaned else ""
+        return False, f"{prog_id} timed out after {timeout_sec}s{extra}"
     except Exception as e:
         return False, f"{prog_id} unavailable: {e}"
 
@@ -329,8 +350,24 @@ def run_adaptive_docx_render_qa(docx_path: Path, qa_dir: Path) -> dict:
         }
 
 
+def _set_style_east_asia_font(style_obj, font_name: str) -> None:
+    """Safely ensure w:rPr and w:rFonts exist before setting w:eastAsia."""
+    rPr = style_obj._element.get_or_add_rPr()
+    rFonts = rPr.find(qn("w:rFonts"))
+    if rFonts is None:
+        rFonts = OxmlElement("w:rFonts")
+        rPr.insert(0, rFonts)
+    rFonts.set(qn("w:eastAsia"), font_name)
+
+
+def _replace_child_xml(parent, tag_qn: str, new_elem) -> None:
+    for old in list(parent.findall(tag_qn)):
+        parent.remove(old)
+    parent.append(new_elem)
+
+
 def style_docx(docx_path: Path) -> dict:
-    """Apply clean readable typography, table borders/shading, and inspect OMML QA."""
+    """Apply clean readable typography, deduplicated table XML styles, and inspect OMML QA."""
     doc = Document(str(docx_path))
     for sec in doc.sections:
         sec.page_width = Mm(210)
@@ -343,7 +380,7 @@ def style_docx(docx_path: Path) -> dict:
     normal = doc.styles["Normal"]
     normal.font.name = "宋体"
     normal.font.size = Pt(10.5)
-    normal._element.rPr.rFonts.set(qn("w:eastAsia"), "宋体")
+    _set_style_east_asia_font(normal, "宋体")
 
     for style_name, sz in [("Heading 1", 15), ("Heading 2", 12.5), ("Heading 3", 11)]:
         if style_name in doc.styles:
@@ -352,9 +389,9 @@ def style_docx(docx_path: Path) -> dict:
             st.font.size = Pt(sz)
             st.font.bold = True
             st.font.color.rgb = RGBColor(0x1E, 0x3A, 0x8A)
-            st._element.rPr.rFonts.set(qn("w:eastAsia"), "黑体")
+            _set_style_east_asia_font(st, "黑体")
 
-    # Style all tables with crisp borders and shaded header row
+    # Style all tables cleanly (replace existing tblBorders/shd to avoid duplicate OOXML tags)
     for tbl in doc.tables:
         tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
         tblPr = tbl._tbl.tblPr
@@ -368,12 +405,12 @@ def style_docx(docx_path: Path) -> dict:
             '<w:insideV w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>'
             '</w:tblBorders>'
         )
-        tblPr.append(borders)
+        _replace_child_xml(tblPr, qn("w:tblBorders"), borders)
         for r_idx, row in enumerate(tbl.rows):
             for cell in row.cells:
                 if r_idx == 0:
                     shd = parse_xml(f'<w:shd {nsdecls("w")} w:fill="EFF6FF"/>')
-                    cell._tc.get_or_add_tcPr().append(shd)
+                    _replace_child_xml(cell._tc.get_or_add_tcPr(), qn("w:shd"), shd)
                 for p in cell.paragraphs:
                     p.paragraph_format.space_before = Pt(2)
                     p.paragraph_format.space_after = Pt(2)
@@ -412,8 +449,21 @@ def style_docx(docx_path: Path) -> dict:
     }
 
 
+def rasterize_svg_to_png(svg_path: Path, out_png: Path, dpi: int = 220) -> bool:
+    """Fallback SVG -> high-DPI PNG conversion via PyMuPDF when pre-rendered PNG is missing."""
+    try:
+        with pymupdf.open(str(svg_path)) as sdoc:
+            if sdoc.page_count < 1:
+                return False
+            pix = sdoc[0].get_pixmap(dpi=dpi, alpha=False)
+            pix.save(str(out_png))
+        return out_png.is_file() and out_png.stat().st_size > 0
+    except Exception:
+        return False
+
+
 def inline_images_in_html(html_text: str, image_dir: Path) -> tuple[str, int]:
-    """Embed image/xxx.svg (inline SVG) or PNG (base64) for 100% self-contained HTML."""
+    """Embed image/xxx.* as base64 data URIs for 100% self-contained HTML."""
     embedded = 0
 
     def repl(m):
@@ -424,15 +474,77 @@ def inline_images_in_html(html_text: str, image_dir: Path) -> tuple[str, int]:
         if not fpath.is_file():
             return m.group(0)
         embedded += 1
-        if fpath.suffix.lower() == ".svg":
-            b64 = base64.b64encode(fpath.read_bytes()).decode("ascii")
-            return f'src="data:image/svg+xml;base64,{b64}"'
-        mime = "image/png" if fpath.suffix.lower() == ".png" else "image/jpeg"
+        mime = MIME_MAP.get(fpath.suffix.lower(), "application/octet-stream")
         b64 = base64.b64encode(fpath.read_bytes()).decode("ascii")
         return f'src="data:{mime};base64,{b64}"'
 
     out = re.sub(r'src="(image/[^"]+)"', repl, html_text)
     return out, embedded
+
+
+def build_monotonic_toc(md_text: str, page_texts_raw: list[str]) -> list[list]:
+    """Build PDF bookmarks with cached normalized page text and a monotonic page cursor.
+
+    Prevents repeated headings (e.g., multiple '本章小结' / '习题') from all pointing
+    back to page 1, and avoids re-extracting PDF text per heading.
+    """
+    norm_pages = [re.sub(r"\s+", "", txt) for txt in page_texts_raw]
+    toc: list[list] = []
+    last_idx = 0
+
+    for ln in md_text.splitlines():
+        hm = re.match(r"^(#{1,3})\s+(.+)$", ln.strip())
+        if not hm:
+            continue
+        lvl, title = len(hm.group(1)), hm.group(2).strip()
+        clean_t = re.sub(r"[`*]", "", title)
+        needle_full = re.sub(r"\s+", "", clean_t)
+        needles = [needle_full[:18], needle_full[:10]] if len(needle_full) > 10 else [needle_full]
+
+        matched_idx = None
+        # Search forward from last matched page first (monotonic order)
+        for needle in needles:
+            if not needle:
+                continue
+            for idx in range(last_idx, len(norm_pages)):
+                if needle in norm_pages[idx]:
+                    matched_idx = idx
+                    break
+            if matched_idx is not None:
+                break
+
+        # Fallback: search earlier pages only if not found forward
+        if matched_idx is None:
+            for needle in needles:
+                if not needle:
+                    continue
+                for idx in range(0, last_idx):
+                    if needle in norm_pages[idx]:
+                        matched_idx = idx
+                        break
+                if matched_idx is not None:
+                    break
+
+        if matched_idx is not None:
+            found_p = matched_idx + 1
+            if matched_idx >= last_idx:
+                last_idx = matched_idx
+        else:
+            found_p = last_idx + 1
+
+        toc.append([lvl, clean_t, found_p])
+
+    if not toc:
+        return []
+
+    # Normalize hierarchy so item 0 is level 1 and depth never jumps > +1
+    norm_toc = []
+    prev_lvl = 0
+    for lvl, title_str, pno in toc:
+        nl = 1 if prev_lvl == 0 else max(1, min(lvl, prev_lvl + 1))
+        norm_toc.append([nl, title_str, pno])
+        prev_lvl = nl
+    return norm_toc
 
 
 def parse_structured_json(md_text: str, book_title: str, meta: dict) -> dict:
@@ -486,7 +598,7 @@ def main() -> int:
 
     md_text = md_src.read_text(encoding="utf-8")
 
-    # Copy referenced SVGs into markdown-with-picture/image/
+    # Copy referenced SVGs/images into markdown-with-picture/image/
     refs = sorted(set(re.findall(r"!\[[^\]]*\]\(image/([^)]+)\)", md_text)))
     missing_imgs = []
     for rname in refs:
@@ -502,14 +614,13 @@ def main() -> int:
     md_out = md_pkg_dir / f"{book}.md"
     md_out.write_text(md_text, encoding="utf-8")
 
-    # 1. HTML via Pandoc --mathml
+    # 1. HTML via Pandoc --mathml (with proper HTML escaping for metadata)
     body_html = pypandoc.convert_text(
         md_text,
         to="html5",
         format="markdown+tex_math_dollars+pipe_tables+raw_html",
         extra_args=["--mathml"],
     )
-    # Enhance page marker paragraphs cleanly
     body_html = re.sub(
         r"<p>(〔(?:原笔记|原书)\s*p\.\d+〕)</p>",
         r'<div class="page-mark">\1</div>',
@@ -517,57 +628,51 @@ def main() -> int:
     )
     body_html, embedded_count = inline_images_in_html(body_html, img_out_dir)
 
+    safe_book = html.escape(book)
+    safe_subtitle = html.escape(args.subtitle)
+    safe_badge = html.escape(args.badge)
+
     full_html = (
         f'<!DOCTYPE html>\n<html lang="zh-CN">\n<head>\n<meta charset="UTF-8" />\n'
-        f'<title>{book}</title>\n<style>{BOOK_CSS}</style>\n</head>\n<body>\n'
-        f'<div class="cover-banner"><h1>{book}</h1>'
-        f'<div class="cover-meta"><span>{args.subtitle}</span>'
-        f'<span class="badge">{args.badge}</span>'
+        f'<title>{safe_book}</title>\n<style>{BOOK_CSS}</style>\n</head>\n<body>\n'
+        f'<div class="cover-banner"><h1>{safe_book}</h1>'
+        f'<div class="cover-meta"><span>{safe_subtitle}</span>'
+        f'<span class="badge">{safe_badge}</span>'
         f'<span>生成时间：{now_iso()}</span></div></div>\n'
         f'{body_html}\n</body>\n</html>\n'
     )
     html_out = outdir / f"{book}.html"
     html_out.write_text(full_html, encoding="utf-8")
 
-    # 2. PDF via headless Edge
+    # 2. PDF via headless Edge/Chrome (with timeout and stderr reporting on failure)
     pdf_out = outdir / f"{book}.pdf"
     browser = find_browser()
-    subprocess.run([
-        browser, "--headless=new", "--disable-gpu", "--no-pdf-header-footer",
-        f"--print-to-pdf={pdf_out}", html_out.as_uri()
-    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if not browser:
+        raise SystemExit("[ERROR] Neither Edge nor Chrome/Chromium found for PDF rendering.")
+    try:
+        res = subprocess.run(
+            [
+                browser, "--headless=new", "--disable-gpu", "--no-pdf-header-footer",
+                f"--print-to-pdf={pdf_out}", html_out.as_uri(),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=180,
+        )
+    except subprocess.TimeoutExpired:
+        raise SystemExit("[ERROR] Headless browser timed out after 180s while printing PDF.")
+    if res.returncode != 0 or not pdf_out.is_file():
+        err_snip = (res.stderr or "").strip()[:400]
+        raise SystemExit(f"[ERROR] Headless browser failed (exit={res.returncode}): {err_snip}")
 
-    # Add bookmarks (TOC) to PDF and inspect page count / literal $ / ¿
+    # Add monotonic bookmarks (TOC) to PDF and inspect page count / literal $ / ¿
     with pymupdf.open(str(pdf_out)) as pdf_doc:
         pdf_pages = pdf_doc.page_count
-        pdf_text = "\n".join(pg.get_text("text") for pg in pdf_doc)
-        # Build TOC by locating heading texts on PDF pages
-        toc = []
-        for ln in md_text.splitlines():
-            hm = re.match(r"^(#{1,3})\s+(.+)$", ln.strip())
-            if not hm:
-                continue
-            lvl, title = len(hm.group(1)), hm.group(2).strip()
-            clean_t = re.sub(r"[`*]", "", title)
-            found_p = 1
-            for pi, pg in enumerate(pdf_doc, 1):
-                if clean_t[:12] in pg.get_text("text"):
-                    found_p = pi
-                    break
-            toc.append([lvl, clean_t, found_p])
+        page_texts_raw = [pg.get_text("text") for pg in pdf_doc]
+        pdf_text = "\n".join(page_texts_raw)
+        toc = build_monotonic_toc(md_text, page_texts_raw)
         if toc:
-            # Normalize hierarchy so item 0 is always level 1 and never jumps > +1
-            norm_toc = []
-            prev_lvl = 0
-            for lvl, title_str, pno in toc:
-                if prev_lvl == 0:
-                    nl = 1
-                else:
-                    nl = min(lvl, prev_lvl + 1)
-                    nl = max(1, nl)
-                norm_toc.append([nl, title_str, pno])
-                prev_lvl = nl
-            toc = norm_toc
             pdf_doc.set_toc(toc)
             tmp_pdf = outdir / f"_{book}.tmp.pdf"
             pdf_doc.save(str(tmp_pdf), deflate=True)
@@ -597,22 +702,33 @@ def main() -> int:
                 "Please close the PDF viewer and re-run."
             )
 
-    # 3. DOCX via Pandoc (swap .svg -> .png from svg_png_dir so Word & WPS render crisply)
+    # 3. DOCX via Pandoc (swap .svg -> .png from svg_png_dir, with PyMuPDF fallback if PNG missing)
     docx_work_dir = outdir / "_docx_tmp"
     docx_img_dir = docx_work_dir / "image"
     docx_img_dir.mkdir(parents=True, exist_ok=True)
     docx_md = md_text
+    docx_auto_rasterized: list[str] = []
+    docx_missing_imgs: list[str] = []
+
     for rname in refs:
-        if rname.endswith(".svg"):
+        if rname.lower().endswith(".svg"):
             png_name = Path(rname).stem + ".png"
             src_png = svg_png_dir / png_name
+            dst_png = docx_img_dir / png_name
             if src_png.is_file():
-                shutil.copy2(src_png, docx_img_dir / png_name)
+                shutil.copy2(src_png, dst_png)
                 docx_md = docx_md.replace(f"image/{rname}", f"image/{png_name}")
+            elif (img_out_dir / rname).is_file() and rasterize_svg_to_png(img_out_dir / rname, dst_png):
+                docx_md = docx_md.replace(f"image/{rname}", f"image/{png_name}")
+                docx_auto_rasterized.append(rname)
+            else:
+                docx_missing_imgs.append(rname)
         else:
             src_p = img_out_dir / rname
             if src_p.is_file():
                 shutil.copy2(src_p, docx_img_dir / rname)
+            else:
+                docx_missing_imgs.append(rname)
 
     docx_out = outdir / f"{book}.docx"
     pypandoc.convert_text(
@@ -624,6 +740,8 @@ def main() -> int:
     )
     shutil.rmtree(docx_work_dir, ignore_errors=True)
     docx_qa = style_docx(docx_out)
+    docx_qa["auto_rasterized_svgs"] = docx_auto_rasterized
+    docx_qa["missing_images"] = docx_missing_imgs
     isolated_math = scan_isolated_math_operators(md_text)
     if args.docx_render_qa:
         qa_dir = Path(args.docx_qa_dir).resolve() if args.docx_qa_dir else (outdir.parent / "01_工程" / "byproducts" / "docx_render_qa")
@@ -640,8 +758,23 @@ def main() -> int:
     qa = {
         "schema_version": "2.1",
         "generated_at": now_iso(),
-        "status": "pass" if not missing_imgs and not isolated_math and docx_qa["literal_dollar"] == 0 and docx_qa["literal_frac"] == 0 and docx_qa["empty_omml_slots"] == 0 and render_ok else "warn",
-        "markdown": {"missing_images": missing_imgs, "figures": len(refs), "isolated_math_operator_warnings": isolated_math, "bytes": md_out.stat().st_size},
+        "status": (
+            "pass"
+            if not missing_imgs
+            and not docx_missing_imgs
+            and not isolated_math
+            and docx_qa["literal_dollar"] == 0
+            and docx_qa["literal_frac"] == 0
+            and docx_qa["empty_omml_slots"] == 0
+            and render_ok
+            else "warn"
+        ),
+        "markdown": {
+            "missing_images": missing_imgs,
+            "figures": len(refs),
+            "isolated_math_operator_warnings": isolated_math,
+            "bytes": md_out.stat().st_size,
+        },
         "html": {
             "embedded_images": embedded_count,
             "bytes": html_out.stat().st_size,
