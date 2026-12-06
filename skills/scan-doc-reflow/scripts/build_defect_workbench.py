@@ -3,13 +3,15 @@
 
 Creates a self-contained local micro-server (.bat + workbench_server.py + index.html)
 that provides:
-  - Left pane: defect cards (with Cloud vs Local OCR diff) + decision + instruction input
+  - Left pane: defect cards (with Primary vs Verifier OCR diff) + decision + instruction input
   - Right pane: 3-mode viewer (Side-by-Side Original | Reflowed PDF, Original Only, Reflowed PDF Only)
-    with independent pan/zoom & red pen/rect/arrow annotations on BOTH Original and Reflowed PDF pages!
-  - Real-time auto-save to disk on every edit/stroke
+    with independent pan/zoom & red pen/rect/arrow annotations on BOTH Original and per-page Reflowed PDF pages!
+  - Per-page reflowed annotation buckets (`reflowed_by_page[fname]`) so multi-page defects never bleed across tabs
+  - Real-time auto-save to disk on every edit/stroke (with debounce race guard on batch export)
   - 1-click batch mark remaining as confirmed-delete
-  - 1-click batch export: renders marked PNG + padded zoomed crop PNG for annotated original and/or
-    reflowed PDF pages, syncs 06_归档QA/source_defects.json, writes feedback_manifest.json, and copies Agent prompt.
+  - 1-click batch export: renders marked PNG + padded zoomed crop PNG for annotated original and ALL
+    annotated reflowed PDF pages, syncs 06_归档QA/source_defects.json, writes feedback_manifest.json,
+    and copies Agent prompt.
 """
 from __future__ import annotations
 
@@ -124,16 +126,26 @@ def render_annotations(page_img_path: Path, strokes: list[dict], out_marked: Pat
     return True
 
 
-def normalize_annot_entry(raw):
-    """Support both legacy list-of-strokes and new {source: [...], reflowed: [...]} dict."""
+def normalize_annot_entry(raw, default_reflowed_file: str | None = None) -> dict:
+    """Support legacy list / {source, reflowed} and per-page {source, reflowed_by_page} formats."""
     if isinstance(raw, list):
-        return {"source": raw, "reflowed": []}
+        return {"source": raw, "reflowed_by_page": {}}
     if isinstance(raw, dict):
-        return {
-            "source": raw.get("source", []) if isinstance(raw.get("source"), list) else [],
-            "reflowed": raw.get("reflowed", []) if isinstance(raw.get("reflowed"), list) else [],
-        }
-    return {"source": [], "reflowed": []}
+        src = raw.get("source", []) if isinstance(raw.get("source"), list) else []
+        by_page: dict[str, list] = {}
+        raw_by_page = raw.get("reflowed_by_page")
+        if isinstance(raw_by_page, dict):
+            for fname, strokes in raw_by_page.items():
+                if isinstance(strokes, list) and strokes:
+                    by_page[Path(fname).name] = strokes
+        # Backward compatibility: migrate legacy single reflowed[] array to default_reflowed_file
+        legacy_ref = raw.get("reflowed")
+        if isinstance(legacy_ref, list) and legacy_ref and default_reflowed_file:
+            key = Path(default_reflowed_file).name
+            if key not in by_page:
+                by_page[key] = legacy_ref
+        return {"source": src, "reflowed_by_page": by_page}
+    return {"source": [], "reflowed_by_page": {}}
 
 
 def run_batch_export() -> dict:
@@ -146,17 +158,16 @@ def run_batch_export() -> dict:
         marked_count = 0
         for it in items:
             did = it["defect_id"]
-            entry = normalize_annot_entry(annots.get(did))
-            src_strokes = entry["source"]
-            ref_strokes = entry["reflowed"]
-
-            page_file = it.get("workbench_page_image")
-            ref_file = it.get("active_reflowed_image") or (
+            default_ref = it.get("active_reflowed_image") or (
                 it.get("workbench_reflowed_images", [None])[0]
             )
+            entry = normalize_annot_entry(annots.get(did), default_ref)
+            src_strokes = entry["source"]
+            ref_by_page = entry["reflowed_by_page"]
 
+            page_file = it.get("workbench_page_image")
             src_marked_rel = src_crop_rel = None
-            ref_marked_rel = ref_crop_rel = None
+            ref_exports: list[dict] = []
 
             if src_strokes and page_file:
                 out_m = EXPORTS_DIR / f"{did}_source_marked.png"
@@ -166,28 +177,41 @@ def run_batch_export() -> dict:
                     src_crop_rel = f"04_原书疑点核对/exports/{out_c.name}"
                     marked_count += 1
 
-            if ref_strokes and ref_file:
-                out_rm = EXPORTS_DIR / f"{did}_reflowed_marked.png"
-                out_rc = EXPORTS_DIR / f"{did}_reflowed_crop.png"
-                if render_annotations(REFLOWED_DIR / ref_file, ref_strokes, out_rm, out_rc, color=(230, 30, 30)):
-                    ref_marked_rel = f"04_原书疑点核对/exports/{out_rm.name}"
-                    ref_crop_rel = f"04_原书疑点核对/exports/{out_rc.name}"
+            for ref_fname in sorted(ref_by_page.keys()):
+                strokes = ref_by_page[ref_fname]
+                if not strokes:
+                    continue
+                stem = Path(ref_fname).stem
+                out_rm = EXPORTS_DIR / f"{did}_{stem}_marked.png"
+                out_rc = EXPORTS_DIR / f"{did}_{stem}_crop.png"
+                if render_annotations(REFLOWED_DIR / ref_fname, strokes, out_rm, out_rc, color=(230, 30, 30)):
+                    ref_exports.append({
+                        "image": ref_fname,
+                        "marked_image_rel": f"04_原书疑点核对/exports/{out_rm.name}",
+                        "crop_image_rel": f"04_原书疑点核对/exports/{out_rc.name}",
+                    })
                     marked_count += 1
+
+            first_ref_export = ref_exports[0] if ref_exports else {}
+            ref_marked_rel = first_ref_export.get("marked_image_rel")
+            ref_crop_rel = first_ref_export.get("crop_image_rel")
 
             it["marked_image_rel"] = src_marked_rel
             it["crop_image_rel"] = src_crop_rel
             it["reflowed_marked_image_rel"] = ref_marked_rel
             it["reflowed_crop_image_rel"] = ref_crop_rel
-            it["has_annotations"] = bool(src_strokes or ref_strokes)
+            it["reflowed_exports"] = ref_exports
+            it["has_annotations"] = bool(src_strokes or ref_exports)
             it["updated_at"] = now_iso()
 
             decision = it.get("human_decision", "pending")
             note = (it.get("human_note") or "").strip()
-            if decision != "pending" or note or src_strokes or ref_strokes:
+            if decision != "pending" or note or src_strokes or ref_exports:
                 actionable.append({
                     "defect_id": did,
                     "pdf_page": it.get("pdf_page"),
                     "reflowed_pdf_page": it.get("active_reflowed_page") or (it.get("reflowed_pdf_pages") or [None])[0],
+                    "reflowed_pdf_pages": it.get("reflowed_pdf_pages", []),
                     "section": it.get("section"),
                     "category": it.get("category"),
                     "human_decision": decision,
@@ -196,6 +220,7 @@ def run_batch_export() -> dict:
                     "source_crop_image_rel": src_crop_rel,
                     "reflowed_marked_image_rel": ref_marked_rel,
                     "reflowed_crop_image_rel": ref_crop_rel,
+                    "reflowed_exports": ref_exports,
                     "pointers": it.get("pointers", {}),
                 })
 
@@ -209,7 +234,7 @@ def run_batch_export() -> dict:
             save_json(SOURCE_DEFECTS_FILE, ssot)
 
         feedback = {
-            "schema_version": "2.0",
+            "schema_version": "2.1",
             "book_title": state.get("book_title", ""),
             "exported_at": now_iso(),
             "total_defects": len(items),
@@ -232,6 +257,7 @@ def run_batch_export() -> dict:
             "annotated_images_generated": marked_count,
             "feedback_file": rel_fb,
             "agent_prompt": agent_prompt,
+            "state": state,
         }
 
 
@@ -330,7 +356,7 @@ def main() -> int:
     actual_port = server.server_address[1]
     url = f"http://127.0.0.1:{actual_port}/"
     print(f"[疑点核对台] 已启动：{url}", flush=True)
-    print("提示：原图与重排 PDF 页均可直接红圈批注，所有修改实时自动落盘，关闭浏览器不丢数据。", flush=True)
+    print("提示：原图与重排 PDF 各页均可独立红圈批注，所有修改实时自动落盘，关闭浏览器不丢数据。", flush=True)
     print("按 Ctrl+C 可关闭本地服务。", flush=True)
     if "--no-browser" not in sys.argv:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
@@ -473,8 +499,8 @@ WORKBENCH_HTML = r'''<!DOCTYPE html>
     <div class="splitter-h" id="splitEditor" title="上下拖动调整编辑区高度（双击重置）"></div>
     <div class="editor" id="editorPane">
       <div class="ocr-compare">
-        <div class="ocr-box"><b id="primaryEngineTitle">主引擎 OCR 识别片段</b><div id="cloudExcerpt">—</div></div>
-        <div class="ocr-box"><b id="verifierEngineTitle">异源校验引擎片段</b><div id="xiaomiExcerpt">—</div></div>
+        <div class="ocr-box"><b id="primaryEngineTitle">主引擎 OCR 识别片段</b><div id="primaryExcerpt">—</div></div>
+        <div class="ocr-box"><b id="verifierEngineTitle">异源校验引擎片段</b><div id="verifierExcerpt">—</div></div>
       </div>
       <div class="decision-row">
         <button id="btn-confirmed_delete" onclick="setDecision('confirmed_delete')">🗑️ 确认删除</button>
@@ -570,6 +596,7 @@ let baseW = { source: 440, reflowed: 440 };
 let drawingSide = null;
 let currentStroke = null;
 let saveTimer = null;
+let isExporting = false;
 
 const LAYOUT_KEY = 'defect_workbench_layout_v2';
 const noteInput = document.getElementById('noteInput');
@@ -613,7 +640,6 @@ function toggleLeftPane() {
 }
 
 function initSplitters() {
-  // 1. Left pane <-> Right pane
   const sMain = document.getElementById('splitMain');
   const leftPane = document.getElementById('leftPane');
   const mainEl = document.getElementById('mainLayout');
@@ -636,7 +662,6 @@ function initSplitters() {
     leftPane.style.width = '34%'; saveLayoutPref({ leftPct: 34 }); fitAll();
   });
 
-  // 2. Source pane <-> Reflowed PDF pane
   const sPages = document.getElementById('splitPages');
   const srcPane = document.getElementById('pane-source');
   const vpEl = document.getElementById('viewports');
@@ -659,7 +684,6 @@ function initSplitters() {
     srcPane.style.flex = '0 0 50%'; saveLayoutPref({ sourcePct: 50 }); fitAll();
   });
 
-  // 3. Defect list (top) <-> Editor (bottom)
   const sEd = document.getElementById('splitEditor');
   const edPane = document.getElementById('editorPane');
   let dragEd = false;
@@ -682,22 +706,51 @@ function initSplitters() {
   });
 }
 
+function itemById(did) {
+  return appState.items.find(x => x.defect_id === did) || null;
+}
+
 function normAnnot(did) {
   const raw = annotations[did];
   if (Array.isArray(raw)) {
-    annotations[did] = { source: raw, reflowed: [] };
+    annotations[did] = { source: raw, reflowed_by_page: {} };
   } else if (!raw || typeof raw !== 'object') {
-    annotations[did] = { source: [], reflowed: [] };
+    annotations[did] = { source: [], reflowed_by_page: {} };
   } else {
     if (!Array.isArray(raw.source)) raw.source = [];
-    if (!Array.isArray(raw.reflowed)) raw.reflowed = [];
+    if (!raw.reflowed_by_page || typeof raw.reflowed_by_page !== 'object') {
+      raw.reflowed_by_page = {};
+    }
+    // Migrate legacy single reflowed[] array cleanly onto the item's primary reflowed page
+    if (Array.isArray(raw.reflowed) && raw.reflowed.length > 0) {
+      const it = itemById(did);
+      const fallbackFile = it && (it.active_reflowed_image || (it.workbench_reflowed_images || [])[0]);
+      if (fallbackFile && !raw.reflowed_by_page[fallbackFile]) {
+        raw.reflowed_by_page[fallbackFile] = raw.reflowed;
+      }
+      delete raw.reflowed;
+    }
   }
   return annotations[did];
 }
 
+function getStrokeList(did, side) {
+  const a = normAnnot(did);
+  if (side === 'source') return a.source;
+  const it = itemById(did);
+  const fname = it && it.active_reflowed_image;
+  if (!fname) return [];
+  if (!Array.isArray(a.reflowed_by_page[fname])) a.reflowed_by_page[fname] = [];
+  return a.reflowed_by_page[fname];
+}
+
 function annotCount(did) {
   const a = normAnnot(did);
-  return a.source.length + a.reflowed.length;
+  let refCount = 0;
+  for (const arr of Object.values(a.reflowed_by_page || {})) {
+    if (Array.isArray(arr)) refCount += arr.length;
+  }
+  return a.source.length + refCount;
 }
 
 async function init() {
@@ -716,7 +769,7 @@ async function init() {
 }
 
 function activeItem() {
-  return appState.items.find(x => x.defect_id === activeId) || null;
+  return itemById(activeId);
 }
 
 function badgeInfo(dec) {
@@ -748,8 +801,8 @@ function renderList() {
 
   for (const it of filtered) {
     const [label, cls] = badgeInfo(it.human_decision || 'pending');
-    const a = normAnnot(it.defect_id);
-    const annTag = (a.source.length + a.reflowed.length) ? ` · 圈点${a.source.length + a.reflowed.length}` : '';
+    const totalAnn = annotCount(it.defect_id);
+    const annTag = totalAnn ? ` · 圈点${totalAnn}` : '';
     const refPages = (it.reflowed_pdf_pages || []).length ? ` → 重排p.${it.reflowed_pdf_pages.join(',')}` : '';
     const div = document.createElement('div');
     div.className = 'card' + (it.defect_id === activeId ? ' selected' : '');
@@ -766,13 +819,35 @@ function renderList() {
   }
 }
 
+function renderReflowedTabs(it) {
+  const refImgs = it.workbench_reflowed_images || [];
+  const refPages = it.reflowed_pdf_pages || [];
+  const tabsEl = document.getElementById('reflowedPageTabs');
+  tabsEl.innerHTML = '';
+  if (refImgs.length <= 1) return;
+  const a = normAnnot(it.defect_id);
+  refImgs.forEach((fname, idx) => {
+    const b = document.createElement('button');
+    const cnt = (a.reflowed_by_page[fname] || []).length;
+    b.textContent = `p.${refPages[idx] || idx + 1}` + (cnt > 0 ? ` (${cnt})` : '');
+    b.className = fname === it.active_reflowed_image ? 'active' : '';
+    b.onclick = () => {
+      it.active_reflowed_image = fname;
+      it.active_reflowed_page = refPages[idx] || null;
+      loadActive();
+      scheduleSave();
+    };
+    tabsEl.appendChild(b);
+  });
+}
+
 function loadActive() {
   const it = activeItem();
   if (!it) return;
   if (appState.primary_label) document.getElementById('primaryEngineTitle').textContent = appState.primary_label;
   if (appState.verifier_label) document.getElementById('verifierEngineTitle').textContent = appState.verifier_label;
-  document.getElementById('cloudExcerpt').textContent = it.primary_excerpt || it.cloud_excerpt || '（无）';
-  document.getElementById('xiaomiExcerpt').textContent = it.verifier_excerpt || it.xiaomi_excerpt || '（无）';
+  document.getElementById('primaryExcerpt').textContent = it.primary_excerpt || it.cloud_excerpt || '（无）';
+  document.getElementById('verifierExcerpt').textContent = it.verifier_excerpt || it.xiaomi_excerpt || '（无）';
   noteInput.value = it.human_note || '';
   for (const k of ['confirmed_delete', 'restore_with_fix', 'keep_as_is']) {
     document.getElementById('btn-' + k).classList.toggle('active', it.human_decision === k);
@@ -792,8 +867,6 @@ function loadActive() {
 
   const refImgs = it.workbench_reflowed_images || [];
   const refPages = it.reflowed_pdf_pages || [];
-  const tabsEl = document.getElementById('reflowedPageTabs');
-  tabsEl.innerHTML = '';
 
   if (refImgs.length > 0) {
     document.getElementById('stage-reflowed').style.display = 'inline-block';
@@ -802,20 +875,7 @@ function loadActive() {
       it.active_reflowed_image = refImgs[0];
       it.active_reflowed_page = refPages[0] || null;
     }
-    if (refImgs.length > 1) {
-      refImgs.forEach((fname, idx) => {
-        const b = document.createElement('button');
-        b.textContent = `p.${refPages[idx] || idx + 1}`;
-        b.className = fname === it.active_reflowed_image ? 'active' : '';
-        b.onclick = () => {
-          it.active_reflowed_image = fname;
-          it.active_reflowed_page = refPages[idx] || null;
-          loadActive();
-          scheduleSave();
-        };
-        tabsEl.appendChild(b);
-      });
-    }
+    renderReflowedTabs(it);
     const pLabel = it.active_reflowed_page ? `第${it.active_reflowed_page}页` : it.active_reflowed_image;
     document.getElementById('reflowedLabel').textContent = `📄 重排PDF ${pLabel}`;
     const refUrl = '/reflowed/' + encodeURIComponent(it.active_reflowed_image);
@@ -826,6 +886,7 @@ function loadActive() {
       redrawSide('reflowed');
     }
   } else {
+    document.getElementById('reflowedPageTabs').innerHTML = '';
     document.getElementById('reflowedLabel').textContent = '📄 重排PDF：未匹配';
     document.getElementById('stage-reflowed').style.display = 'none';
     document.getElementById('empty-reflowed').style.display = 'block';
@@ -924,7 +985,7 @@ function redrawSide(side) {
   ctx.clearRect(0, 0, cvs.width, cvs.height);
   const it = activeItem();
   if (!it) return;
-  const strokes = normAnnot(it.defect_id)[side] || [];
+  const strokes = getStrokeList(it.defect_id, side);
   const all = (drawingSide === side && currentStroke) ? [...strokes, currentStroke] : strokes;
   ctx.strokeStyle = '#ef4444';
   ctx.fillStyle = '#ef4444';
@@ -968,7 +1029,9 @@ function getNormPoint(cvs, e) {
 function bindCanvas(side) {
   const cvs = els[side].canvas;
   cvs.addEventListener('pointerdown', (e) => {
-    if (!activeId) return;
+    const it = activeItem();
+    if (!it) return;
+    if (side === 'reflowed' && !it.active_reflowed_image) return;
     drawingSide = side;
     cvs.setPointerCapture(e.pointerId);
     currentStroke = { tool: currentTool, points: [getNormPoint(cvs, e)] };
@@ -983,10 +1046,12 @@ function bindCanvas(side) {
   });
   cvs.addEventListener('pointerup', () => {
     if (drawingSide !== side || !currentStroke || !activeId) return;
-    normAnnot(activeId)[side].push(currentStroke);
+    getStrokeList(activeId, side).push(currentStroke);
     drawingSide = null;
     currentStroke = null;
     redrawSide(side);
+    const it = activeItem();
+    if (it && side === 'reflowed') renderReflowedTabs(it);
     renderList();
     scheduleSave();
   });
@@ -994,29 +1059,48 @@ function bindCanvas(side) {
 
 function undoStroke(side) {
   if (!activeId) return;
-  const arr = normAnnot(activeId)[side];
+  const arr = getStrokeList(activeId, side);
   if (!arr.length) return;
   arr.pop();
   redrawSide(side);
+  const it = activeItem();
+  if (it && side === 'reflowed') renderReflowedTabs(it);
   renderList();
   scheduleSave();
 }
 
 function clearStrokes(side) {
-  if (!activeId) return;
-  normAnnot(activeId)[side] = [];
+  const it = activeItem();
+  if (!it) return;
+  const a = normAnnot(it.defect_id);
+  if (side === 'source') {
+    a.source = [];
+  } else if (it.active_reflowed_image) {
+    a.reflowed_by_page[it.active_reflowed_image] = [];
+    renderReflowedTabs(it);
+  }
   redrawSide(side);
   renderList();
   scheduleSave();
 }
 
+function cancelPendingSave() {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+}
+
 function scheduleSave() {
+  if (isExporting) return;
   document.getElementById('savePill').textContent = '保存中...';
-  if (saveTimer) clearTimeout(saveTimer);
+  cancelPendingSave();
   saveTimer = setTimeout(doSave, 300);
 }
 
 async function doSave() {
+  if (isExporting) return;
+  saveTimer = null;
   try {
     const res = await fetch('/api/save', {
       method: 'POST',
@@ -1040,24 +1124,35 @@ function batchMarkRemainingDelete() {
   }
   renderList();
   loadActive();
+  cancelPendingSave();
   doSave();
   alert(`已将剩余 ${count} 条未处理疑点全部标记为【确认删除】并自动存档。`);
 }
 
 let lastPrompt = '';
 async function batchExportToAgent() {
-  const res = await fetch('/api/batch_process', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ state: appState, annotations }),
-  });
-  const data = await res.json();
-  lastPrompt = data.agent_prompt || '';
-  document.getElementById('modalStats').textContent =
-    `共 ${data.total_defects} 条疑点，已整理 ${data.processed_count} 条意见，合成并裁切 ${data.annotated_images_generated} 组红圈高清批注图（含原图与重排页，已写入 ${data.feedback_file} 并同步 06_归档QA/source_defects.json）。`;
-  document.getElementById('agentPromptText').textContent = lastPrompt;
-  document.getElementById('modalBg').style.display = 'flex';
-  copyPrompt();
+  // Prevent a queued debounced /api/save from arriving after /api/batch_process and overwriting exports
+  cancelPendingSave();
+  isExporting = true;
+  document.getElementById('savePill').textContent = '批处理导出中...';
+  try {
+    const res = await fetch('/api/batch_process', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state: appState, annotations }),
+    });
+    const data = await res.json();
+    if (data.state) appState = data.state;
+    lastPrompt = data.agent_prompt || '';
+    document.getElementById('savePill').textContent = '✅ 批处理已落盘';
+    document.getElementById('modalStats').textContent =
+      `共 ${data.total_defects} 条疑点，已整理 ${data.processed_count} 条意见，合成并裁切 ${data.annotated_images_generated} 组红圈高清批注图（含原图与各重排页，已写入 ${data.feedback_file} 并同步 06_归档QA/source_defects.json）。`;
+    document.getElementById('agentPromptText').textContent = lastPrompt;
+    document.getElementById('modalBg').style.display = 'flex';
+    copyPrompt();
+  } finally {
+    isExporting = false;
+  }
 }
 
 function copyPrompt() {
@@ -1066,6 +1161,7 @@ function copyPrompt() {
 
 window.addEventListener('resize', () => { fitSide('source'); fitSide('reflowed'); });
 window.addEventListener('beforeunload', () => {
+  cancelPendingSave();
   navigator.sendBeacon('/api/save', JSON.stringify({ state: appState, annotations }));
 });
 
@@ -1100,11 +1196,17 @@ def map_defects_to_reflowed_pdf(items: list[dict], pdf_path: Path, out_dir: Path
     doc = pymupdf.open(str(pdf_path))
     page_texts = [pg.get_text("text") for pg in doc]
 
-    # Identify pages that are NOT the front summary table
+    # Probe ONLY leading front-matter pages for an optional front defect summary table,
+    # stopping immediately once actual body page markers appear (never mis-triggers on body/appendix text).
     body_start_idx = 0
-    for idx, txt in enumerate(page_texts):
-        if any(kw in txt for kw in ("疑点汇总", "疑点核对状态", "缺失题目")):
-            body_start_idx = max(body_start_idx, idx + 1)
+    front_probe_limit = min(5, max(0, len(page_texts) - 1))
+    page_marker_re = re.compile(r"(?:原笔记|原书)\s*p\.\d+\b")
+    for idx in range(front_probe_limit):
+        txt = page_texts[idx]
+        if page_marker_re.search(txt):
+            break
+        if any(kw in txt for kw in ("疑点汇总", "疑点核对状态", "原书疑点清单", "待确认疑点汇总")):
+            body_start_idx = idx + 1
 
     # Pre-index original page spans in reflowed PDF using 〔原笔记 p.X〕 / 〔原书 p.X〕 markers
     orig_page_spans: dict[int, list[int]] = {}
