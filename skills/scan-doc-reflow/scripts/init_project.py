@@ -24,6 +24,53 @@ if SCRIPT_DIR not in sys.path:
 from _common import composite_on_white_rgb, list_source_images, now_iso, sha256_file
 
 
+def audit_pdf_text_layer(pdf_path: Path) -> dict:
+    """Lightweight PyMuPDF text-layer diagnostic (advisory only; never replaces visual spot-check).
+
+    Counts non-whitespace chars, Unicode PUA / replacement-char (U+FFFD) ratios,
+    and embedded bitmap coverage per page to flag broken text layers vs scans.
+    """
+    broken_pages: list[int] = []
+    native_pages: list[int] = []
+    scan_pages: list[int] = []
+
+    with pymupdf.open(str(pdf_path)) as doc:
+        for pno, page in enumerate(doc, 1):
+            raw_txt = page.get_text("text") or ""
+            non_ws = [ch for ch in raw_txt if not ch.isspace()]
+            char_cnt = len(non_ws)
+            fffd_cnt = raw_txt.count("\ufffd")
+            pua_cnt = sum(
+                1
+                for ch in non_ws
+                if (0xE000 <= ord(ch) <= 0xF8FF) or (0xF0000 <= ord(ch) <= 0x10FFFF)
+            )
+            bad_ratio = (fffd_cnt + pua_cnt) / char_cnt if char_cnt else 0.0
+
+            page_area = max(1.0, float(page.rect.width * page.rect.height))
+            img_area = 0.0
+            for img in page.get_images(full=True):
+                xref = img[0]
+                for rect in page.get_image_rects(xref):
+                    img_area += max(0.0, float(rect.width * rect.height))
+            img_ratio = min(1.0, img_area / page_area)
+
+            if char_cnt >= 10 and (bad_ratio >= 0.05 or fffd_cnt >= 3 or pua_cnt >= 5):
+                broken_pages.append(pno)
+            elif char_cnt >= 80 and img_ratio < 0.65:
+                native_pages.append(pno)
+            else:
+                scan_pages.append(pno)
+
+    return {
+        "advisory_only": True,
+        "note": "启发式文字层体检信号，仅作辅助分流参考；若检出 native_text_pages，仍须抽查 3-5 页看图逐字核对防漏公式。",
+        "broken_text_layer_pages": broken_pages,
+        "native_text_pages": native_pages,
+        "scan_pages": scan_pages,
+    }
+
+
 def build_lossless_pdf_from_images(images: list[Path], out_pdf: Path) -> list[dict]:
     """Pack images into a PDF without re-compressing upright JPEGs.
 
@@ -124,6 +171,7 @@ def main() -> int:
     source_type = "pdf"
     image_records = []
 
+    text_layer_audit = None
     if src.is_file() and src.suffix.lower() == ".pdf":
         shutil.copy2(src, locked_pdf)
         orig_sha = sha256_file(src)
@@ -132,6 +180,7 @@ def main() -> int:
             sys.exit("[ERROR] Copied PDF SHA-256 mismatch!")
         with pymupdf.open(str(locked_pdf)) as doc:
             page_count = doc.page_count
+        text_layer_audit = audit_pdf_text_layer(locked_pdf)
         sha_lines.append(f"{copy_sha}  {locked_pdf.name}")
     elif src.is_dir():
         source_type = "image_folder"
@@ -176,6 +225,8 @@ def main() -> int:
     if image_records:
         source_manifest["raw_images_dir_rel"] = "00_原始扫描件/raw_images"
         source_manifest["images"] = image_records
+    if text_layer_audit is not None:
+        source_manifest["text_layer_audit"] = text_layer_audit
     write_json(d_source / "source_manifest.json", source_manifest)
 
     if args.route == "a":

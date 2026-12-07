@@ -26,7 +26,9 @@ from _common import encode_image_for_vlm, list_source_images, now_iso, verify_lo
 
 DEFAULT_PROMPT = (
     "请逐字逐行准确识别图片中的所有手写/印刷文字、数学公式和表格，输出为 Markdown。"
-    "公式用 LaTeX（行内用 $...$，独立公式用 $$...$$）；图画或架构图位置标注 [FIGURE: 简短说明]；"
+    "公式用 LaTeX（行内用 $...$ 且内侧不留空格，独立公式用 $$...$$ 独占行）；"
+    "填空题的空白横线必须保留为连续全角下划线（如 ＿＿＿＿＿＿），严禁忽略或丢弃；"
+    "图画或架构图位置标注 [FIGURE: 简短说明]；"
     "确实模糊无法唯一辨认的个别字词标注 [[UNCERTAIN: 猜测]]，不要凭空编造，不要输出纸张页眉日期栏。"
 )
 

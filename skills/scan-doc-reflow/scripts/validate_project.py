@@ -2,6 +2,8 @@
 """Project structure, SHA-256, JSON integrity, and cleanliness validator.
 
 Validates a scan-doc-reflow project directory against references/folder-spec.md
+(4-format delivery: PDF, DOCX, JSON, Markdown+image; print HTML strictly kept in
+`01_工程/byproducts/`; optional opt-in `07_网页与知识库准备/<book-slug>/` bundle)
 and returns exit code 0 (PASS) or 1 (FAIL) with actionable fix hints.
 """
 from __future__ import annotations
@@ -19,6 +21,8 @@ if SCRIPT_DIR not in sys.path:
 from _common import sha256_file
 
 FORBIDDEN_DIRS = {"assets", "images", "pictures", "pdf", "docx", "html", "json"}
+ASCII_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+ASCII_ASSET_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 
 # Detects Windows drive paths (C:\..., E:/...) and macOS/Linux user home paths (/Users/..., /home/...)
 # without falsely matching URLs like https://example.com/home/page.
@@ -44,6 +48,35 @@ def verify_sha256sums(sums_file: Path) -> list[str]:
             continue
         if sha256_file(target) != expected:
             errs.append(f"SHA-256 mismatch: {target.relative_to(base.parent)}")
+    return errs
+
+
+def validate_web_ready_dir(web_root: Path, project_root: Path) -> list[str]:
+    """Validate optional opt-in `07_网页与知识库准备/<book-slug>/` bundles."""
+    errs: list[str] = []
+    slug_dirs = [p for p in web_root.iterdir() if p.is_dir()]
+    if not slug_dirs:
+        errs.append("07_网页与知识库准备 exists but contains no <book-slug>/ bundle directory")
+        return errs
+    for sd in slug_dirs:
+        rel = sd.relative_to(project_root).as_posix()
+        if not ASCII_SLUG_RE.match(sd.name):
+            errs.append(f"Web bundle slug must be pure ASCII lowercase/hyphens: {rel}")
+        for req in ("manifest.json", "full.md"):
+            if not (sd / req).is_file():
+                errs.append(f"Missing required web bundle file: {rel}/{req}")
+        ch_dir = sd / "chapters"
+        if not ch_dir.is_dir() or not list(ch_dir.glob("*.md")):
+            errs.append(f"Missing chapter Markdown slices in: {rel}/chapters/")
+        img_dir = sd / "image"
+        if img_dir.is_dir():
+            for af in img_dir.iterdir():
+                if af.is_file() and not ASCII_ASSET_RE.match(af.name):
+                    errs.append(f"Non-ASCII or invalid web asset filename: {rel}/image/{af.name}")
+        # Enforce framework-agnostic / style-free boundary
+        for stray in sd.rglob("*"):
+            if stray.is_file() and stray.suffix.lower() in (".html", ".htm", ".css"):
+                errs.append(f"Style/HTML file not allowed in style-free web bundle: {stray.relative_to(project_root).as_posix()}")
     return errs
 
 
@@ -113,6 +146,16 @@ def main() -> int:
             if sub.is_dir() and sub.name.lower() in FORBIDDEN_DIRS:
                 errors.append(f"Forbidden directory found: {sub.relative_to(root).as_posix()}")
 
+    # 4b. Print-stage HTML must stay strictly in 01_工程/byproducts/, never in 02_样页审阅 or 05_最终交付
+    for scope in ["02_样页审阅", "05_最终交付"]:
+        sd = root / scope
+        if not sd.is_dir():
+            continue
+        for hf in sd.glob("*.html"):
+            errors.append(
+                f"Print-stage HTML must not be placed in {scope}/ (move to 01_工程/byproducts/): {hf.relative_to(root).as_posix()}"
+            )
+
     # 5. JSON parse + zero absolute path hardcoding check (excluding byproducts/)
     for jf in root.rglob("*.json"):
         if "byproducts" in jf.parts:
@@ -127,11 +170,11 @@ def main() -> int:
         if ABS_PATH_RE.search(raw):
             errors.append(f"Absolute path leak in manifest: {rel}")
 
-    # 6. Delivery-stage checks (prefer book.basename from project_manifest.json)
+    # 6. Delivery-stage checks (4 pure formats + QA summaries; prefer book.basename from project_manifest.json)
     book = (manifest_book_name or source_book_title or root.name).strip()
     if args.stage == "delivery":
         deliv = root / "05_最终交付"
-        for f in [f"{book}.pdf", f"{book}.docx", f"{book}.html", f"{book}.json", "delivery_manifest.json", "SHA256SUMS.txt"]:
+        for f in [f"{book}.pdf", f"{book}.docx", f"{book}.json", "delivery_manifest.json", "SHA256SUMS.txt"]:
             if not (deliv / f).is_file():
                 errors.append(f"Missing final deliverable: 05_最终交付/{f}")
         if not (deliv / "markdown-with-picture" / f"{book}.md").is_file():
@@ -149,6 +192,11 @@ def main() -> int:
         if route == "local" and atu.is_file():
             if "cloud_ocr_quota" in atu.read_text(encoding="utf-8"):
                 errors.append("Local route agent_token_usage.json must not contain cloud_ocr_quota")
+
+    # 7. Optional opt-in 07_网页与知识库准备/ validation (only if user opted in)
+    web_root = root / "07_网页与知识库准备"
+    if web_root.is_dir():
+        errors.extend(validate_web_ready_dir(web_root, root))
 
     status = "PASS" if not errors else "FAIL"
     print(json.dumps({
