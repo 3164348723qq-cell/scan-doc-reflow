@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 from pathlib import Path
@@ -528,6 +529,7 @@ WORKBENCH_HTML = r'''<!DOCTYPE html>
       <button onclick="changeZoom(0.15)">➕</button>
       <button onclick="fitAll()">适配宽度</button>
       <button onclick="resetLayout()" title="重置所有窗口分隔比例">重置布局</button>
+      <span class="pill" title="输入备注时自动屏蔽快捷键；按 Esc 可退出备注框" style="margin-left:auto;">快捷键：↑/↓ 切换 · 1/2/3 决策 · Ctrl+Z 撤销</span>
     </div>
 
     <div class="viewports" id="viewports">
@@ -594,6 +596,7 @@ let viewMode = 'split';
 let zoom = 1.0;
 let baseW = { source: 440, reflowed: 440 };
 let drawingSide = null;
+let lastCanvasSide = 'source';
 let currentStroke = null;
 let saveTimer = null;
 let isExporting = false;
@@ -783,14 +786,8 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
 }
 
-function renderList() {
-  const total = appState.items.length;
-  const done = appState.items.filter(x => x.human_decision && x.human_decision !== 'pending').length;
-  document.getElementById('progressPill').textContent = `已核对 ${done} / ${total}`;
-
-  const list = document.getElementById('defectList');
-  list.innerHTML = '';
-  const filtered = appState.items.filter(it => {
+function getFilteredItems() {
+  return appState.items.filter(it => {
     const dec = it.human_decision || 'pending';
     const hasAnn = annotCount(it.defect_id) > 0;
     if (currentFilter === 'pending') return dec === 'pending';
@@ -798,6 +795,16 @@ function renderList() {
     if (currentFilter === 'annotated') return hasAnn;
     return true;
   });
+}
+
+function renderList() {
+  const total = appState.items.length;
+  const done = appState.items.filter(x => x.human_decision && x.human_decision !== 'pending').length;
+  document.getElementById('progressPill').textContent = `已核对 ${done} / ${total}`;
+
+  const list = document.getElementById('defectList');
+  list.innerHTML = '';
+  const filtered = getFilteredItems();
 
   for (const it of filtered) {
     const [label, cls] = badgeInfo(it.human_decision || 'pending');
@@ -1033,6 +1040,7 @@ function bindCanvas(side) {
     if (!it) return;
     if (side === 'reflowed' && !it.active_reflowed_image) return;
     drawingSide = side;
+    lastCanvasSide = side;
     cvs.setPointerCapture(e.pointerId);
     currentStroke = { tool: currentTool, points: [getNormPoint(cvs, e)] };
     redrawSide(side);
@@ -1159,6 +1167,43 @@ function copyPrompt() {
   if (navigator.clipboard && lastPrompt) navigator.clipboard.writeText(lastPrompt).catch(() => {});
 }
 
+function stepDefect(delta) {
+  const filtered = getFilteredItems();
+  if (!filtered.length) return;
+  const idx = filtered.findIndex(x => x.defect_id === activeId);
+  const nextIdx = idx < 0 ? 0 : Math.min(filtered.length - 1, Math.max(0, idx + delta));
+  activeId = filtered[nextIdx].defect_id;
+  renderList();
+  loadActive();
+  const sel = document.querySelector('.defect-list .card.selected');
+  if (sel) sel.scrollIntoView({ block: 'nearest' });
+}
+
+document.addEventListener('keydown', (e) => {
+  const modalOpen = document.getElementById('modalBg').style.display === 'flex';
+  if (modalOpen) {
+    if (e.key === 'Escape') document.getElementById('modalBg').style.display = 'none';
+    return;
+  }
+  const tag = (e.target && e.target.tagName) || '';
+  const inEditable = tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT' || (e.target && e.target.isContentEditable);
+  if (inEditable) {
+    if (e.key === 'Escape') e.target.blur();
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+    e.preventDefault();
+    undoStroke(lastCanvasSide);
+    return;
+  }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === 'ArrowUp') { e.preventDefault(); stepDefect(-1); }
+  else if (e.key === 'ArrowDown') { e.preventDefault(); stepDefect(1); }
+  else if (e.key === '1') { e.preventDefault(); setDecision('confirmed_delete'); }
+  else if (e.key === '2') { e.preventDefault(); setDecision('restore_with_fix'); }
+  else if (e.key === '3') { e.preventDefault(); setDecision('keep_as_is'); }
+});
+
 window.addEventListener('resize', () => { fitSide('source'); fitSide('reflowed'); });
 window.addEventListener('beforeunload', () => {
   cancelPendingSave();
@@ -1176,6 +1221,16 @@ chcp 65001 >nul
 cd /d "%~dp0"
 python workbench_server.py
 pause
+'''
+
+LAUNCH_SH = '''#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 workbench_server.py
+else
+  exec python workbench_server.py
+fi
 '''
 
 
@@ -1350,6 +1405,12 @@ def main() -> int:
     (wb_dir / "workbench_server.py").write_text(WORKBENCH_SERVER_PY, encoding="utf-8")
     (wb_dir / "index.html").write_text(WORKBENCH_HTML, encoding="utf-8")
     (wb_dir / "打开疑点核对台.bat").write_text(LAUNCH_BAT, encoding="utf-8")
+    sh_path = wb_dir / "打开疑点核对台.sh"
+    sh_path.write_text(LAUNCH_SH, encoding="utf-8", newline="\n")
+    try:
+        os.chmod(sh_path, 0o755)
+    except OSError:
+        pass
 
     print(json.dumps({
         "status": "ok",
