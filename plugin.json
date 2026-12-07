@@ -1,8 +1,8 @@
 {
   "name": "scan-doc-reflow",
-  "displayName": "Scan Doc Reflow (扫描文档与笔记五格式重排)",
+  "displayName": "Scan Doc Reflow (扫描文档与笔记四格式重排)",
   "version": "1.0.0",
-  "description": "Reflow scanned PDFs, textbooks, papers, and handwritten note images into print-ready PDF, editable OMML DOCX, offline HTML, JSON, and Markdown via Cloud Route A or Local-OCR Route B with 10% sample-first gating, vector SVG diagrams, and dual-pane defect workbench.",
+  "description": "Reflow scanned PDFs, textbooks, papers, and handwritten note images into print-ready PDF, editable OMML DOCX, structured JSON, and Markdown+image (with optional framework-agnostic web/knowledge-base bundle) via Cloud Route A or Local-OCR Route B.",
   "author": {
     "name": "3164348723qq-cell",
     "url": "https://github.com/3164348723qq-cell"
@@ -13,7 +13,7 @@
     "url": "https://github.com/3164348723qq-cell/scan-doc-reflow"
   },
   "suggestedPrompts": [
-    "帮我把这份扫描 PDF 重排为 PDF、可编辑公式 Word 和离线 HTML",
+    "帮我把这份扫描 PDF 重排为 PDF、可编辑公式 Word 和 Markdown 工程源",
     "我有一组清晰手写学习笔记图片，请走不依赖云端 OCR 的本地路线重排",
     "先帮我体检本机环境与硬件，引导配置适合我的 OCR 重排路线"
   ]

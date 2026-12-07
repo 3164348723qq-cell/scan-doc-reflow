@@ -4,7 +4,7 @@
 
 - **橙色节点**：需要用户拍板的 3 个关键决策点；
 - **红色节点**：降级模式与诚实标注分支；
-- **绿色节点**：五格式纯净交付、4 级自适应质检门禁与透明收工汇报。
+- **绿色节点**：四格式纯净交付、4 级自适应质检门禁、透明收工汇报与按需可选 07 网页数据包导出。
 
 ---
 
@@ -21,7 +21,7 @@ flowchart TD
     TextCheck -->|"否 / 图片输入"| U1
 
     U1{"【用户决策 ①】确认页序、book_map 与样页数（默认报 总页数 × 10%，支持自定义）"}
-    U1 -->|"确认样页范围"| SampleRun["2. 极速样页小闭环：仅切所选样页上传云端识别 + 针对性校对，生成 02_样页审阅 五格式成品"]
+    U1 -->|"确认样页范围"| SampleRun["2. 极速样页小闭环：仅切所选样页上传云端识别 + 针对性校对，生成 02_样页审阅 四格式成品"]
     SampleRun --> U2{"【用户决策 ②】审阅样页：定版型风格 + 提前交代避坑与注意事项"}
     U2 -->|"需调整版式"| ReviseSample["旧样页归档至 改版记录/vN_说明/，按意见调整后重出样页"]
     ReviseSample --> U2
@@ -50,11 +50,11 @@ flowchart TD
     U3 --> ApplyFix["Agent 二次核验红圈局部裁片防误读 → 按锚点批量回填修正并同步疑点状态"]
     ApplyFix --> BuildFinal
 
-    BuildFinal["6. 生成 05_最终交付 纯净五格式（PDF / 原生 OMML DOCX / 离线 HTML / JSON / MD+image）与 SHA256SUMS"]
-    BuildFinal --> QA["4 级自适应门禁：PDF/HTML/MD 核验 + Word XML 静态全检 + 自动探测 Word / WPS / LibreOffice 静默渲染（三者皆无则平滑降级并提示）"]
-    QA -->|"发现渲染或公式异常"| FixQA["定位孤立运算符、OMML 空槽或排版异常并修复重测"]
+    BuildFinal["6. 生成 05_最终交付 纯净四格式（PDF / 原生 OMML DOCX / JSON / MD+image；打印 HTML 退回 byproducts）与 SHA256SUMS"]
+    BuildFinal --> QA["4 级自适应门禁：PDF/MD/填空横线/Callout 核验 + Word XML 静态全检 + 自动探测 Word / WPS / LibreOffice 静默渲染"]
+    QA -->|"发现渲染或公式异常"| FixQA["单向回改 Markdown 或 --print-css，严禁手改 print_stage.html"]
     FixQA --> BuildFinal
-    QA -->|"全部通过"| Report(["完成交付：回报五格式成品 + 有效总耗时与分阶段耗时 + 云端已用/剩余额度 + Agent Token 消耗（亿）"])
+    QA -->|"全部通过"| Report(["完成交付：回报四格式成品 + 有效耗时 + 云端额度 + Agent Token（亿），并询问是否按需导出 07_网页与知识库准备"])
 
     style U1 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
     style U2 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
@@ -80,7 +80,7 @@ flowchart TD
     TextLayer -->|"否 / 图片输入"| U1
 
     U1{"【用户决策 ①】确认页序、book_map 与样页数（默认报 总页数 × 10%，支持自定义）"}
-    U1 -->|"确认样页范围"| SampleRun["2. 极速样页小闭环：仅对所选样页运行本地 OCR（跑完即释显存），生成 02_样页审阅 五格式成品"]
+    U1 -->|"确认样页范围"| SampleRun["2. 极速样页小闭环：仅对所选样页运行本地 OCR（跑完即释显存），生成 02_样页审阅 四格式成品"]
     SampleRun --> U2{"【用户决策 ②】审阅样页：定版型 + 提前交代避坑注意事项 + 敲定 B1/B2 主副策略"}
     U2 -->|"需调整版式"| ReviseSample["上一版归档至 改版记录/vN_说明/，按意见调整后重出样页"]
     ReviseSample --> U2
@@ -105,11 +105,11 @@ flowchart TD
     U3 --> ApplyFix["Agent 二次核验红圈局部裁片防误读 → 按锚点批量回填修正并同步疑点状态"]
     ApplyFix --> BuildFinal
 
-    BuildFinal["6. 生成 05_最终交付 纯净五格式（PDF / 原生 OMML DOCX / 离线 HTML / JSON / MD+image）与 SHA256SUMS"]
-    BuildFinal --> QA["4 级自适应门禁：PDF/HTML/MD 核验 + Word XML 静态全检 + 自动探测 Word / WPS / LibreOffice 静默渲染（三者皆无则平滑降级并提示）"]
-    QA -->|"发现渲染或公式异常"| FixQA["定位孤立运算符、OMML 空槽或排版异常并修复重测"]
+    BuildFinal["6. 生成 05_最终交付 纯净四格式（PDF / 原生 OMML DOCX / JSON / MD+image；打印 HTML 退回 byproducts）与 SHA256SUMS"]
+    BuildFinal --> QA["4 级自适应门禁：PDF/MD/填空横线/Callout 核验 + Word XML 静态全检 + 自动探测 Word / WPS / LibreOffice 静默渲染"]
+    QA -->|"发现渲染或公式异常"| FixQA["单向回改 Markdown 或 --print-css，严禁手改 print_stage.html"]
     FixQA --> BuildFinal
-    QA -->|"全部通过"| Done(["完成交付：回报五格式成品 + 有效总耗时与分阶段耗时 + Agent 与本地 OCR Token 消耗（亿）（不含云端额度）"])
+    QA -->|"全部通过"| Done(["完成交付：回报四格式成品 + 有效耗时 + Agent 与本地 Token（亿，无云端额度），并询问是否按需导出 07_网页与知识库准备"])
 
     style U1 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
     style U2 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412

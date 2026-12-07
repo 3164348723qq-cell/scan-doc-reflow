@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  smoke-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Syntax check all Python scripts
+        run: |
+          python -B -m py_compile skills/scan-doc-reflow/scripts/*.py
+
+      - name: Run init -> validate -> web-export smoke test
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -B - <<'PY'
+          import json, subprocess, sys, tempfile
+          from pathlib import Path
+          from PIL import Image, ImageDraw
+          import pymupdf
+
+          scripts = Path("skills/scan-doc-reflow/scripts")
+          with tempfile.TemporaryDirectory() as tmp:
+              t = Path(tmp)
+              imgs = t / "imgs"
+              imgs.mkdir()
+              im = Image.new("RGBA", (320, 420), (0, 0, 0, 0))
+              ImageDraw.Draw(im).rectangle([60, 60, 260, 260], fill=(30, 80, 180, 255))
+              im.save(imgs / "p1.png")
+              Image.new("RGB", (320, 420), (245, 245, 245)).save(imgs / "p2.webp", format="WEBP")
+
+              proj_a = t / "proj_route_a"
+              subprocess.run([
+                  sys.executable, str(scripts / "init_project.py"),
+                  "--route", "a", "--book", "O'Reilly & Notes",
+                  "--source", str(imgs), "--out", str(proj_a),
+              ], check=True)
+              subprocess.run([
+                  sys.executable, str(scripts / "validate_project.py"),
+                  "--project", str(proj_a), "--stage", "init",
+              ], check=True)
+
+              # Verify transparent PNG composited on white background
+              with pymupdf.open(str(proj_a / "00_原始扫描件" / "O'Reilly & Notes.pdf")) as d:
+                  assert d[0].get_pixmap(dpi=72).pixel(5, 5)[:3] == (255, 255, 255)
+
+              proj_b = t / "proj_route_b"
+              subprocess.run([
+                  sys.executable, str(scripts / "init_project.py"),
+                  "--route", "b", "--book", "Local Notes",
+                  "--source", str(proj_a / "00_原始扫描件" / "O'Reilly & Notes.pdf"),
+                  "--out", str(proj_b),
+              ], check=True)
+              sm = json.loads((proj_b / "00_原始扫描件" / "source_manifest.json").read_text(encoding="utf-8"))
+              assert "text_layer_audit" in sm
+              subprocess.run([
+                  sys.executable, str(scripts / "validate_project.py"),
+                  "--project", str(proj_b), "--stage", "init",
+              ], check=True)
+
+              # Verify opt-in web_ready exporter + validator integration
+              md_dir = proj_b / "05_最终交付" / "markdown-with-picture"
+              img_dir = md_dir / "image"
+              img_dir.mkdir(parents=True)
+              (img_dir / "fig-01.svg").write_text(
+                  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><circle cx="50" cy="50" r="30"/></svg>',
+                  encoding="utf-8",
+              )
+              (md_dir / "Local Notes.md").write_text(
+                  "# 第一章 测试\n\n〔原笔记 p.1〕\n\n春江水暖鸭先知，＿＿＿＿＿＿。\n\n"
+                  "> [!example] 冒泡排序\n> 时间复杂度为 $O(n^2)$。\n\n![示意](image/fig-01.svg)\n",
+                  encoding="utf-8",
+              )
+              subprocess.run([
+                  sys.executable, str(scripts / "export_web_ready.py"),
+                  "--project", str(proj_b), "--slug", "local-notes", "--include-search-index",
+              ], check=True)
+              subprocess.run([
+                  sys.executable, str(scripts / "validate_project.py"),
+                  "--project", str(proj_b), "--stage", "init",
+              ], check=True)
+              print("CI smoke tests PASSED")
+          PY
