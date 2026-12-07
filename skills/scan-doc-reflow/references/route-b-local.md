@@ -1,6 +1,6 @@
 # 纯本地 OCR 扫描重排指南
 
-> **适用对象**：希望**不依赖任何云端 OCR 平台**，将扫描版教材、讲义、论文 PDF 或成组学习笔记图片，在本机完成识别、校对与高质量五格式重排（阅读打印 PDF、原生公式可编辑 Word、离线单文件 HTML、结构化 JSON、Markdown 工程源）的普通用户与执行 Agent。  
+> **适用对象**：希望**不依赖任何云端 OCR 平台**，将扫描版教材、讲义、论文 PDF 或成组学习笔记图片，在本机完成识别、校对与高质量四格式重排（阅读打印 PDF、原生公式可编辑 Word、结构化 JSON、Markdown 工程源；交付后可按需导出通用知识库/网页数据包）的普通用户与执行 Agent。  
 > 项目目录结构请同步参照[folder-spec.md](./folder-spec.md)。
 
 ---
@@ -58,7 +58,7 @@ flowchart TD
     TextLayer -->|"否 / 图片输入"| U1
 
     U1{"【用户决策 ①】确认页序、book_map 与样页数（默认报 总页数 × 10%，支持自定义）"}
-    U1 -->|"确认样页范围"| SampleOCR["2. 极速样页小闭环：仅对所选样页运行本地 OCR，几分钟内生成 02_样页审阅 五格式成品"]
+    U1 -->|"确认样页范围"| SampleOCR["2. 极速样页小闭环：仅对所选样页运行本地 OCR，几分钟内生成 02_样页审阅 四格式成品"]
     SampleOCR --> U2{"【用户决策 ②】审阅样页：定版型 + 提前交代避坑注意事项 + 敲定 B1/B2 主副策略"}
     U2 -->|"需调整版式"| ReviseSample["上一版归档至 改版记录/vN_说明/，调整后重出样页"]
     ReviseSample --> U2
@@ -83,11 +83,11 @@ flowchart TD
     U3 --> ApplyFix["Agent 二次核验红圈裁片防误读 → 按精确锚点批量回填修正并同步疑点状态"]
     ApplyFix --> BuildFinal
 
-    BuildFinal["6. 生成 05_最终交付 纯净五格式（PDF / 原生 OMML DOCX / 离线 HTML / JSON / MD+image）与 SHA256SUMS"]
-    BuildFinal --> RenderQA["4 级自适应门禁：PDF/HTML/MD 核验 + Word XML 静态全检 + 自动探测 Word / WPS / LibreOffice 静默渲染（三者皆无则平滑降级并提示）"]
-    RenderQA -->|"发现渲染或公式异常"| FixFormula["修复孤立运算符、OMML 空槽或排版异常并复测"]
+    BuildFinal["6. 生成 05_最终交付 纯净四格式（PDF / 原生 OMML DOCX / JSON / MD+image；打印 HTML 退回 byproducts）与 SHA256SUMS"]
+    BuildFinal --> RenderQA["4 级自适应门禁：PDF/MD/填空横线/Callout 核验 + Word XML 静态全检 + 自动探测 Word / WPS / LibreOffice 静默渲染"]
+    RenderQA -->|"发现渲染或公式异常"| FixFormula["单向回改 Markdown 或 --print-css，严禁手改 print_stage.html"]
     FixFormula --> BuildFinal
-    RenderQA -->|"全部通过"| Done(["完成交付：回报五格式成品 + 有效总耗时与分阶段耗时 + Agent 与本地 OCR Token 消耗（亿）（不含云端额度）"])
+    RenderQA -->|"全部通过"| Done(["完成交付：回报四格式成品 + 有效耗时 + Agent 与本地 Token（亿，无云端额度），并询问是否按需导出 07_网页与知识库准备"])
 
     style U1 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
     style U2 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
@@ -112,7 +112,7 @@ flowchart TD
 
 ### 第 2 步：极速先出样页定版型（在全量识别与疑点核对之前）
 
-- **绝不先跑全量**：只针对刚敲定的样页运行本地 OCR，几分钟内即交付 `02_样页审阅/` 五格式成品与预览图（此阶段**不建立**全书疑点核对台）。
+- **绝不先跑全量**：只针对刚敲定的样页运行本地 OCR，几分钟内即交付 `02_样页审阅/` 四格式成品与预览图（打印中间 HTML 落盘至 `01_工程/byproducts/sample_print_stage.html`，此阶段**不建立**全书疑点核对台）。
 - **样页三大价值**：① 确认字号、行距、公式、表格与插图风格；② 让用户提前指出整本书的避坑与注意事项（如页眉格干扰、专业符号习惯、模糊题处理口径）；③ 顺带对比两款本地引擎在本书上的表现，决定全量采用「速度型主跑 + 高精度精准校验」还是「高精度主跑 + 速度型补漏」。
 - **审批门控**：样页如需修改，将上一版快照归档至 `02_样页审阅/改版记录/vN_说明/`；**未经用户明确通过审批，不得启动全量识别**。
 
@@ -138,10 +138,10 @@ flowchart TD
 1. **三层裁决分工**：
    - **第一层（机械拦截）**：直接淘汰存在复读循环、截断或畸形伪表格的劣质候选；
    - **第二层（可选评分器）**：若已部署多候选评分器且两候选均通过机械检查，可做块级打分辅助排序；
-   - **第三层（多模态原图裁决 vs 人工终审）**：多模态 Agent 对照高分辨率原图，**字迹清晰的普通 OCR 误识（漏字、错符号、漏段）直接修正，不混入原书疑点**；只要原图本身模糊、污损遮挡、涂改歧义或疑似原书笔误无法 100% 唯一确认，**严禁私自猜测**，全部统一登记至单一真相源 `06_归档QA/source_defects.json`。
+   - **第三层（多模态原图裁决 vs 人工终审）**：多模态 Agent 对照高分辨率原图，**字迹清晰的普通 OCR 误识（漏字、错符号、漏段、填空题漏短横线）直接修正，不混入原书疑点**（填空横线统一写为连续全角底线 `＿＿＿＿＿＿`）；只要原图本身模糊、污损遮挡、涂改歧义或疑似原书笔误无法 100% 唯一确认，**严禁私自猜测**，全部统一登记至单一真相源 `06_归档QA/source_defects.json`。
 2. **图表与表格标准**：
-   - 原理框图、架构图、流程图可采用矢量 SVG 重绘（Markdown/HTML/PDF 原生矢量呈现；DOCX 同步渲染 2x/300 DPI 高清 PNG 嵌入，确保 Word 与 WPS 均清晰无损）；真实照片或复杂手绘图按原图高清裁切放入 `markdown-with-picture/image/`（禁止建 `assets/` 目录）。
-   - 所有表格统一重构为原生表格。
+   - 原理框图、架构图、流程图可采用矢量 SVG 重绘（带完整 `viewBox` 且不写死全画布纯白底框；Markdown/PDF 原生矢量呈现，DOCX 同步渲染 2x/300 DPI 高清 PNG 嵌入，确保 Word 与 WPS 均清晰无损）；真实照片或复杂手绘图按原图高清裁切放入 `markdown-with-picture/image/`（推荐纯 ASCII 小写文件名，禁止建 `assets/` 目录）。
+   - 所有表格统一重构为原生表格（大表格放正文顶层，不嵌套进引用块内）；定义/定理/例题/解答/易错点可使用 `> [!definition/theorem/example/solution/warning]` 语义块。
 
 ### 第 5 步：全书集中疑点核对（`04_原书疑点核对/`）
 
@@ -150,9 +150,9 @@ flowchart TD
   - 全部核完点击 **「⚡ 一键批处理并复制指令给 Agent」**，本地服务自动合成红圈标注图与外扩局部高清裁片、输出 `feedback_manifest.json` 并同步真相源；
   - Agent 结合红圈裁片做二次防误读核实后，按精确锚点一次性回填修订。
 
-### 第 6 步：五格式构建、公式渲染防线与收工汇报
+### 第 6 步：四格式构建、公式与填空横线防线及收工汇报
 
-最终成品纯净输出至 `05_最终交付/`（单文件外层平铺无 `pdf/`、`docx/`、`html/`、`json/` 包装目录，附 `delivery_manifest.json` 与 `SHA256SUMS.txt`）。
+最终成品纯净输出至 `05_最终交付/`（单文件外层平铺无 `pdf/`、`docx/`、`html/`、`json/` 包装目录，零 `*.html` 泄漏；打印中间层 HTML 固定写入 `01_工程/byproducts/print_stage.html` 且严禁手改；附 `delivery_manifest.json` 与 `SHA256SUMS.txt`）。
 
 #### 必须内置的公式与多端渲染防线
 
@@ -164,11 +164,11 @@ flowchart TD
    - 清理零宽字符，规范集合差符号 `\setminus` 输出，为空矩阵单元补占位，确保 `empty_omml_slots == 0`；
    - PDF 端对导语与紧随表格启用防断页（`break-after: avoid`）；允许 DOCX 为阅读与打印舒适度产生合理页数膨胀。
 3. **硬性验收门禁**：
-   - **Markdown**：`missing_images == 0`，全部采用 `image/文件名` 相对引用，广告/页眉残留命中 `0`；
-   - **HTML**：离线单文件可开，`external_http_refs == 0`；
-   - **PDF**：书签层级正常，`literal_dollar == 0`、`inverted_qmark == 0`，关键图表页抽查无重叠裁切；
+   - **Markdown（唯一真相源）**：`missing_images == 0`，全部采用 `image/文件名` 相对引用，填空横线统一全角 `＿＿＿＿＿＿`，广告/页眉残留命中 `0`；
+   - **打印中间层 HTML（`01_工程/byproducts/print_stage.html`）**：不进入交付目录，`external_http_refs == 0`；
+   - **PDF**：单调书签层级正常，平滑实心填空横线、`literal_dollar == 0`、`inverted_qmark == 0`、`raw_callout_tags == 0`，关键图表页抽查无重叠裁切；
    - **DOCX（4 级自适应质检，零强迫安装办公软件）**：
-     - 先执行纯 Python Word XML 静态全检：`literal_dollar == 0`、`literal_frac == 0`、`empty_omml_slots == 0`、孤立运算符静态拦截与插图媒体完整；
+     - 先执行纯 Python Word XML 静态全检：`literal_dollar == 0`、`literal_frac == 0`、`empty_omml_slots == 0`、`raw_callout_tags == 0`、孤立运算符静态拦截与插图媒体完整；
      - 再按本机已装软件自动探测静默导出 PDF 复测：**Microsoft Word COM → WPS COM（带防弹窗与超时保护）→ LibreOffice Headless**，确认 `inverted_qmark == 0`、`literal_dollar == 0`；
      - 若本机三者均未安装或接口受限，平滑降级为纯 XML 静态全检并在交付报告与 QA 中如实提示「未执行视觉渲染复测，建议打开快速翻阅」，绝不强迫用户额外下载大型办公软件。
 
@@ -176,9 +176,10 @@ flowchart TD
 
 完成交付并写齐 `06_归档QA/` 全部汇总审计文件后，向用户提交精简真实的最终报告（**不汇报云端 OCR 额度**）：
 
-1. **五格式成品与哈希核验**：列出 `05_最终交付/` 路径、文件规模、渲染门禁实测指标及校验徽章（诚实口径：未做独立人工盲评时，绝不宣称具体文字/公式准确率百分比）；
+1. **四格式成品与哈希核验**：列出 `05_最终交付/` 路径、文件规模、渲染门禁实测指标及校验徽章（诚实口径：未做独立人工盲评时，绝不宣称具体文字/公式准确率百分比）；
 2. **本次实际有效总耗时与分阶段耗时**：严格扣除人工审阅与等待时间，清晰列出初始化、主引擎识别、显存切换、异源校验、样页审阅与全书构建质检各阶段耗时；
-3. **Token 消耗统计（换算「亿」单位）**：基于真实日志汇报本次扫描任务 Agent 侧的输入/输出/缓存读取 Token 消耗及换算后的「亿」计数单位，以及本机 OCR 引擎的推理 Token 汇总（零云端 OCR API 费用）。
+3. **Token 消耗统计（换算「亿」单位）**：基于真实日志汇报本次扫描任务 Agent 侧的输入/输出/缓存读取 Token 消耗及换算后的「亿」计数单位，以及本机 OCR 引擎的推理 Token 汇总（零云端 OCR API 费用）；
+4. **按需询问网页/知识库导出**：收工末尾询问用户是否需要按需在 `07_网页与知识库准备/<book-slug>/` 导出框架无关的通用数据包（详见[web-export-spec.md](./web-export-spec.md)）。
 
 ---
 
@@ -191,5 +192,5 @@ flowchart TD
 - [ ] 样页已先于全量识别与疑点核对交付，并获得用户「通过审批」
 - [ ] `01_工程/02_全书/` 已开启落盘机械拦截与防复读重试；B1 校验仅狙击风险/抽检页
 - [ ] 原件自身疑点已统一登记于 `06_归档QA/source_defects.json`，未混入常规 OCR 修补
-- [ ] `05_最终交付/` 五格式通过 PDF 与 4 级自适应 DOCX 质检门禁，全项目零 `03_云端*`、零 `assets/`、零本机绝对路径硬编码
+- [ ] `05_最终交付/` 四格式通过 PDF 与 4 级自适应 DOCX 质检门禁，零 `*.html` 泄漏（打印中间层在 `01_工程/byproducts/`），全项目零 `03_云端*`、零 `assets/`、零本机绝对路径硬编码
 - [ ] 收工报告完整包含有效总耗时及分阶段耗时、Agent 与本地 OCR Token 消耗（含亿单位），且不含云端额度项
