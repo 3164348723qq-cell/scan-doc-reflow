@@ -19,7 +19,7 @@ SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from _common import find_browser, find_libreoffice
+from _common import find_browser, find_libreoffice, utf8_env, POWERSHELL_UTF8
 
 REQUIRED_MODULES = [
     ("pymupdf", "pymupdf"),
@@ -46,7 +46,7 @@ def check_pandoc_binary() -> tuple[bool, str | None, str | None]:
         hit = shutil.which("pandoc")
         if hit:
             try:
-                out = subprocess.check_output([hit, "--version"], text=True, timeout=8).splitlines()
+                out = subprocess.check_output([hit, "--version"], encoding="utf-8", errors="replace", env=utf8_env(), timeout=8).splitlines()
                 ver = out[0].split()[-1] if out else "unknown"
             except Exception:
                 ver = "unknown"
@@ -59,7 +59,7 @@ def check_windows_com(prog_id: str) -> bool:
         return False
     cmd = f"$t = [Type]::GetTypeFromProgID('{prog_id}'); if ($t) {{ 'YES' }} else {{ 'NO' }}"
     try:
-        out = subprocess.check_output(["powershell", "-NoProfile", "-Command", cmd], text=True, timeout=8).strip()
+        out = subprocess.check_output(["powershell", "-NoProfile", "-Command", POWERSHELL_UTF8 + cmd], encoding="utf-8", errors="replace", env=utf8_env(), timeout=8).strip()
         return out == "YES"
     except Exception:
         return False
@@ -71,7 +71,7 @@ def check_gpu() -> list[dict]:
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=name,memory.total,memory.used,memory.free", "--format=csv,noheader"],
-            text=True,
+            encoding="utf-8", errors="replace", env=utf8_env(),
             timeout=8,
         ).strip()
         gpus = []

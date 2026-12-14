@@ -24,7 +24,8 @@ SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from _common import encode_image_for_vlm, list_source_images, now_iso, verify_local_openai_server
+from _common import encode_image_for_vlm, list_source_images, now_iso, verify_local_openai_server, read_utf8
+from _markdown import mechanical_math_warnings
 
 TABLE_RULE_LINE_RE = re.compile(r"^[\s|:=\-_*+]+$")
 
@@ -76,21 +77,8 @@ def check_mechanical_anomalies(text: str, finish_reason: str | None) -> list[str
     if has_runaway_substring_loop(stripped):
         issues.append("runaway_substring_loop")
 
-    # Check single-line odd unescaped $ (excluding $$ blocks)
-    odd_dollar_lines = 0
-    for ln in lines:
-        cleaned = re.sub(r"\\\$", "", ln)
-        cleaned = cleaned.replace("$$", "")
-        if cleaned.count("$") % 2 == 1:
-            odd_dollar_lines += 1
-    if odd_dollar_lines > 0:
-        issues.append(f"odd_inline_dollar_lines({odd_dollar_lines})")
-
-    # Check \begin{...} / \end{...} balance
-    begins = re.findall(r"\\begin\{([^}]+)\}", stripped)
-    ends = re.findall(r"\\end\{([^}]+)\}", stripped)
-    if len(begins) != len(ends):
-        issues.append(f"unbalanced_latex_env(begin={len(begins)},end={len(ends)})")
+    for warning in mechanical_math_warnings(text):
+        issues.append(f"{warning['issue']}(line={warning['line']})")
 
     return issues
 
@@ -177,7 +165,7 @@ def main() -> int:
         out_md = raw_dir / f"page_{pno:04d}.md"
 
         if not args.force and out_md.is_file() and out_md.stat().st_size > 0:
-            text = out_md.read_text(encoding="utf-8")
+            text = read_utf8(out_md)
             issues = check_mechanical_anomalies(text, "cached")
             rec = {
                 "pdf_page": pno,

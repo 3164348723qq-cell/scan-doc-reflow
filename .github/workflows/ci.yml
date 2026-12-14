@@ -27,6 +27,12 @@ jobs:
         run: |
           python -B -m py_compile skills/scan-doc-reflow/scripts/*.py
 
+      - name: Run offline safeguard and reliability tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -B -m unittest discover -s tests -v
+
       - name: Run init -> validate -> web-export smoke test
         env:
           PYTHONDONTWRITEBYTECODE: "1"

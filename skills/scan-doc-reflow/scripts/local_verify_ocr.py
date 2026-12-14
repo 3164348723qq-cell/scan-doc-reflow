@@ -22,7 +22,8 @@ SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from _common import encode_image_for_vlm, list_source_images, now_iso, verify_local_openai_server
+from _common import encode_image_for_vlm, list_source_images, now_iso, verify_local_openai_server, read_utf8
+from _markdown import strip_genuine_html
 
 DEFAULT_PROMPT = (
     "请逐字逐行准确识别图片中的所有手写/印刷文字、数学公式和表格，输出为 Markdown。"
@@ -36,7 +37,7 @@ DEFAULT_PROMPT = (
 def normalize_for_diff(text: str) -> str:
     text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
     text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)
-    text = re.sub(r"<[^>]+>", " ", text)
+    text = strip_genuine_html(text)
     text = re.sub(r"\s+", "", text)
     return text.lower()
 
@@ -75,7 +76,7 @@ def load_recorded_pages(jsonl_path: Path) -> set[int]:
     pages: set[int] = set()
     if not jsonl_path.is_file():
         return pages
-    for ln in jsonl_path.read_text(encoding="utf-8").splitlines():
+    for ln in read_utf8(jsonl_path).splitlines():
         if not ln.strip():
             continue
         try:
@@ -128,7 +129,7 @@ def main() -> int:
         out_md = raw_dir / f"page_{pno:04d}.md"
         freshly_run = False
         if out_md.is_file() and out_md.stat().st_size > 0:
-            v_text = out_md.read_text(encoding="utf-8")
+            v_text = read_utf8(out_md)
             stats = {"elapsed_sec": 0.0, "finish_reason": "cached", "prompt_tokens": None, "completion_tokens": None}
             print(f"[p{pno:02d}] cached ({len(v_text)} chars)", flush=True)
         else:
@@ -139,7 +140,7 @@ def main() -> int:
             print(f"[p{pno:02d}] done in {stats['elapsed_sec']}s ({len(v_text)} chars, finish={stats['finish_reason']})", flush=True)
 
         primary_md_path = primary_dir / f"page_{pno:04d}.md"
-        primary_text = primary_md_path.read_text(encoding="utf-8") if primary_md_path.is_file() else ""
+        primary_text = read_utf8(primary_md_path) if primary_md_path.is_file() else ""
         sim = round(difflib.SequenceMatcher(None, normalize_for_diff(primary_text), normalize_for_diff(v_text)).ratio(), 4)
         uncertain_hits = re.findall(r"\[\[UNCERTAIN[^\]]*\]\]", v_text)
 

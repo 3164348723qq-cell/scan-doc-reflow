@@ -9,7 +9,7 @@
 
 1. **原件只读锁定**：原始 PDF 或原始图片文件夹始终留在原位，不移动、不改名、不修改；初始化时完整复制至项目内的 `00_原始扫描件/` 并核对 SHA-256。
 2. **单一路径、互不混建**：一个项目只执行用户选定的一条 OCR 路线（云端 A 路线或纯本地 B 路线），不在同一项目内并行建立两套识别目录。
-3. **相对路径与目录洁癖**：项目内所有 JSON 清单必须使用**相对项目根目录的正斜杠（`/`）相对路径**，禁止写入含本机盘符或用户名的绝对路径；严禁在项目根目录之外生成 `_preview`、`_tools` 等散落临时目录，所有辅助实验与渲染质检副产物统一收容在 `01_工程/byproducts/`。
+3. **相对路径与目录洁癖**：JSON 清单使用**正斜杠（`/`）相对路径**；源件／项目清单相对项目根，构建 QA `binding_base: qa_file_parent` 相对 QA 文件父目录，交付 manifest 相对交付目录，归档索引相对其文件父目录。禁止写入含本机盘符或用户名的绝对路径；严禁在项目根目录之外散落临时目录，辅助实验与渲染质检副产物统一收容在 `01_工程/byproducts/`。
 4. **按需生成、拒绝空壳**：初始化阶段仅建立必需的基础骨架与真实源清单；各执行阶段的子目录与记录文件在该阶段实际运行时落盘，不提前铺设无用空目录或长期停留 `pending` 的占位文件。
 
 ---
@@ -103,7 +103,7 @@
 
 ### 4.3 `source_manifest.json` 关键字段
 
-记录 `book_title`、`source_type`（`pdf` 或 `image_folder`）、`locked_pdf_rel`、`locked_pdf_bytes`、`locked_pdf_sha256`、`page_count`、`verified`、`readonly_policy` 与 `created_at`；图片输入时额外记录 `raw_images_dir_rel` 与逐页 `images[]`（含 `pdf_page`、`original_filename`、`locked_rel_path`、`width_px`、`height_px`、`exif_transposed`、`sha256`）。`source_manifest.json` 与 `SHA256SUMS.txt` 仅用于源件溯源，不参与 OCR 或排版。
+记录 `book_title`、`source_type`（`pdf` 或 `image_folder`）、`locked_pdf_rel`、`locked_pdf_bytes`、`locked_pdf_sha256`、`page_count`、`verified`、`readonly_policy` 与 `created_at`；图片输入时额外记录 `raw_images_dir_rel` 与逐页 `images[]`（含 `pdf_page`、`original_filename`、`locked_rel_path`、`width_px`、`height_px`、`exif_transposed`、`sha256`）。清单用于源件溯源；构建器和核对台核验锁源 PDF 哈希，将当前源件绑定到成品与页面缓存，不据此宣称 OCR 已异源校验。
 
 ---
 
@@ -114,7 +114,7 @@
 ```text
 01_工程/
 ├─ 00_共享/
-│  ├─ project_manifest.json           # 项目路线、平台/本地校验引擎、异源校验徽章与目录相对路径映射
+│  ├─ project_manifest.json           # 项目路线、引擎计划与相对路径；不作为校验已完成的证据
 │  ├─ book_map.json                   # 全书静态页面结构（PDF 页码、印刷页码偏移、章节边界、排除页）
 │  ├─ svgs/                           # 按需生成：矢量重绘插图（.svg）
 │  └─ svg_pngs/                       # 按需生成：供 DOCX 清晰嵌入的高清 PNG 渲染副本
@@ -152,14 +152,16 @@
 | **纯本地 B 路线（B2 单模型降级）** | `02_本地OCR/` | `04_脚本与结构校验/` | **严禁用同一模型重复跑两遍冒充异源校验**；交付必须标注「未经异源校验」 |
 | **纯本地 B 路线（B1 双不同架构模型串行）** | `02_本地OCR/` | `04_{第二本地引擎名}校验/` | 默认速度型引擎全量识别后释放显存，再启动高精度引擎仅校验风险/抽检页（或按样页对比切为高精度主跑 + 速度型补漏）；交付标注「已通过本地双引擎异源校验」 |
 
+上表说明路线与校验任务；**实际徽章必须来自已完成的证据**，不会因为路由字段或两个模型已安装而通过。构建器默认 `待核验`，显式本地单路配置为 `仅本地单路待复核`；绑定证据的全量／抽检范围分别生成 `已通过异源校验` / `已通过异源抽检`。参数与证据结构见 [build-and-qa.md](build-and-qa.md)。
+
 ---
 
 ## 6. 文件命名与多格式存放规则
 
 以下规则同时适用于 `02_样页审阅/`、`03_云端原始产物_from-{平台名}/` 与 `05_最终交付/`：
 
-1. **单文件格式平铺外层**：`.pdf`、`.docx`、`.json` 直接放在所属目录外层，**禁止**建立 `pdf/`、`docx/`、`html/`、`json/` 等单文件包装子目录；打印中间层 `.html` 统一收容至 `01_工程/byproducts/`，**禁止**落入 `02_样页审阅/` 或 `05_最终交付/`。
-2. **统一使用 `<项目名>`**：所有正式成品必须使用 `<项目名>` 作为主文件名（如 `<项目名>.pdf`、`<项目名>.docx`），不自行附加版本号或“最终版”字样。
+1. **单文件格式平铺外层**：`.pdf`、`.json`（以及按需启用 `.docx` 时的 `<项目名>.docx`）直接放在所属目录外层，**禁止**建立 `pdf/`、`docx/`、`html/`、`json/` 等单文件包装子目录；打印中间层 `.html` 统一收容至 `01_工程/byproducts/`，**禁止**落入 `02_样页审阅/` 或 `05_最终交付/`。
+2. **统一使用 `<项目名>`**：所有正式成品必须使用 `<项目名>` 作为主文件名（如 `<项目名>.pdf`、`<项目名>.json`，启用 Word 时附 `<项目名>.docx`），不自行附加版本号或“最终版”字样。
 3. **Markdown 与图片目录唯一标准**：Markdown 及其配图统一放在 `markdown-with-picture/` 中：
 
 ```text
@@ -181,7 +183,7 @@ markdown-with-picture/
 ```text
 02_样页审阅/
 ├─ <项目名>.pdf
-├─ <项目名>.docx
+├─ <项目名>.docx                        # 可选：仅当 --include-docx / --formats ...,docx,... 启用时生成
 ├─ <项目名>.json
 ├─ 当前版本.json
 ├─ review_manifest.json
@@ -241,12 +243,14 @@ markdown-with-picture/
 ├─ annotations_vectors.json           # 原图与重排 PDF 两侧独立的红笔/红框/箭头矢量批注
 ├─ feedback_manifest.json             # 点击「一键批处理」后生成的结构化修订反馈清单
 ├─ pages/                             # 涉及疑点的原始扫描高分图
+├─ source_page_cache.json              # 源 PDF、页码、DPI 与图片哈希绑定；失配重渲染
 ├─ reflowed_pages/                    # 对应重排 PDF（样页或全书）的页面渲染图
 └─ exports/                           # 批处理合成的红圈整页图（*_marked.png）与外扩局部高清裁片（*_crop.png）
 ```
 
 - **无原件疑点时**：若整份文档经校验确认不存在原件自身疑点，`04_原书疑点核对/` 保持空目录即可，不强行生成空白工作台或伪造占位条目。
 - **闭环同步**：用户点击「一键批处理并复制指令给 Agent」后，本地服务自动同步更新 `06_归档QA/source_defects.json` 并生成 `feedback_manifest.json`；Agent 依据批注裁片复核后按精确锚点修正文稿、更新疑点状态并重出交付物。
+- **防旧样页**：自动重排 PDF 必须精确命名且通过同名 JSON `build_binding` 的书名、版本（如指定）、PDF／Markdown／锁源哈希检查，不采用任意首个 PDF。历史 PDF 显式覆盖与原图指针元数据要求见 [核对台绑定](build-and-qa.md#核对台拒绝过期样页和页面缓存)。
 
 ---
 
@@ -257,7 +261,7 @@ markdown-with-picture/
 ```text
 05_最终交付/
 ├─ <项目名>.pdf
-├─ <项目名>.docx
+├─ <项目名>.docx                        # 可选：仅当 --include-docx / --formats ...,docx,... 启用时生成
 ├─ <项目名>.json
 ├─ delivery_manifest.json
 ├─ SHA256SUMS.txt
@@ -266,8 +270,8 @@ markdown-with-picture/
    └─ image/
 ```
 
-- **`delivery_manifest.json`**：关联源件 SHA-256、四格式交付物相对路径与哈希、OCR 路线与校验模式（含「已通过本地异源校验」或「未经异源校验」明确标注）、构建时间与验收状态。
-- **`SHA256SUMS.txt`**：覆盖目录内全部正式交付文件（含 `markdown-with-picture/` 下的 Markdown 与插图），用于分发前与接收后的完整性复核。
+- **`delivery_manifest.json`**：由 `package_delivery.py` 生成，记录交付成品和 QA 归档的相对路径、字节数、哈希及汇总状态。成品 `<项目名>.json` 的 `meta` / `build_binding` 保存统一元数据、徽章证据及源件绑定。
+- **`SHA256SUMS.txt`**：由打包器最后生成，递归覆盖全部交付文件（含 manifest、Markdown 与插图），只排除根目录该校验文件自身；空清单、重复、漏列、越界、哈希错误都拒绝。
 - **纯净度约束**：严禁混入 `*.html` 打印中间层、OCR 分片、临时预览图、构建缓存、日志脚本或未通过审核的历史草稿。
 
 ---
@@ -278,18 +282,20 @@ markdown-with-picture/
 
 ```text
 06_归档QA/
-├─ format_qa_matrix.json              # 四种交付格式（MD/PDF/DOCX/JSON）及打印中间层的逐项机械与渲染质检矩阵
+├─ format_qa_matrix.json              # 默认三格式（PDF/JSON/MD）或启用 DOCX 时的逐项机械与渲染质检矩阵（未生成 DOCX 时标注 skipped）
 ├─ gate_audit.json                    # 页面完整性、公式/表格/插图、字面 $ 与 ¿ 检查及验收门判定
-├─ quality_review.json                # 样页审批与人工复核结论摘要
+├─ quality_review.json                # 已提供内容审计结果；未执行的视觉复核如实 not_run
 ├─ source_defects.json                # 原件疑点单一真相源（登记原书模糊/遮挡/疑似笔误及处置状态）
-├─ artifact_metrics.json              # 最终交付各文件的体积、页数、书签数、OMML 公式数与 SHA-256
-├─ stage_timings.json                 # 扣除人工等待后的总耗时与各阶段实际处理耗时汇总
-├─ ocr_telemetry_summary.json         # 各 OCR 引擎逐页调用次数、耗时、完成状态与异常页汇总
+├─ artifact_metrics.json              # 交付文件字节数、SHA-256 与总字节；页数/OMML 在格式 QA 中
+├─ stage_timings.json                 # 仅复制已测阶段时间；未测为 unknown / null
+├─ ocr_telemetry_summary.json         # 保留已有 OCR 统计；无记录则 not_run，不伪造计数
 ├─ audit_index.json                   # 上述审计文件的统一入口索引（全部采用相对路径）
 └─ agent_token_usage.json             # 记录本次扫描任务 Agent Token 消耗及换算后的「亿」计数单位（纯本地路线不含云端额度字段）
 ```
 
 > **诚实标注要求**：机械质检与异源校验通过仅代表结构、渲染与跨引擎一致性达标，不代表经过独立人工逐字盲评；在未开展独立盲评前，上述 QA 文件中不得宣称具体准确率百分比。
+
+运行 `build_deliverables.py --qa-out .../build_qa.json`、`audit_deliverables.py --out .../content_audit.json` 后，将两份实测文件交给 `package_delivery.py --build-qa ... --audit-json ...`。构建器不直接写交付 manifest 或全套归档。状态 `pass` / `warn` / `fail` / `degraded` / `not_run` 和编码、元数据参数见 [build-and-qa.md](build-and-qa.md)。`agent_token_usage.json` 需实际日志另行记录，打包器不生成它；前三者未知时不能编造结果。
 
 ---
 
@@ -308,13 +314,13 @@ markdown-with-picture/
 - [ ] 项目根目录名与 `<项目名>` 完全一致，未发生目录套娃
 - [ ] `00_原始扫描件/source_manifest.json`、`SHA256SUMS.txt` 与 `01_工程/00_共享/project_manifest.json` 均已生成且为合法 JSON
 - [ ] 路线隔离严格生效：云端路线具备 `03_云端原始产物_from-{平台名}/`；纯本地路线不存在任何云端目录或平台标识
-- [ ] 所有 JSON 清单仅使用相对项目根目录的正斜杠路径，零本机绝对路径硬编码
+- [ ] JSON 清单使用正斜杠相对路径并遵循其绑定基准，零本机绝对路径硬编码
 
 ### 12.2 最终交付前检查
 
 - [ ] `02_样页审阅/` 已在全量识别前按约 10%（或用户指定范围）完成样页审批记录（或已如实登记跳过授权），历史改版已妥善归档至 `改版记录/`
 - [ ] `04_原书疑点核对/` 在全书初稿后一次性生成并与 `06_归档QA/source_defects.json` 状态一致，未混入常规 OCR 错识修补
-- [ ] `05_最终交付/` 包含完整四种格式（`PDF` / `DOCX` / `JSON` / `markdown-with-picture/`）、`delivery_manifest.json` 与 `SHA256SUMS.txt`，单文件无包装子目录且零 `*.html` 泄漏（打印中间层已归入 `01_工程/byproducts/`）
+- [ ] `05_最终交付/` 包含默认纯净三格式（`PDF` / `JSON` / `markdown-with-picture/`；如项目启用 `--include-docx` 含 `<项目名>.docx`）、`delivery_manifest.json` 与 `SHA256SUMS.txt`，单文件无包装子目录且零 `*.html` 泄漏（打印中间层已归入 `01_工程/byproducts/`）
 - [ ] Markdown 位于 `markdown-with-picture/<项目名>.md`，图片均位于 `markdown-with-picture/image/` 且引用无缺失
 - [ ] `06_归档QA/` 汇总文件齐全、可解析，且交付标注与实际校验模式一致（单引擎或低配降级已如实标为「未经异源校验」）
 - [ ] 收工汇报已列出有效总耗时与分阶段耗时、Agent Token 消耗（亿单位），以及云端额度消耗与剩余（仅云端 A 路线；纯本地 B 路线不出现云端额度项）

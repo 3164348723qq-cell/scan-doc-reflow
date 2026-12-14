@@ -12,13 +12,15 @@ import argparse
 import json
 import re
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from _common import sha256_file
+from _common import sha256_file, read_utf8
+from _markdown import markdown_images, resolve_image_reference
+from _metadata import format_artifact_paths, resolve_delivery_formats
 
 FORBIDDEN_DIRS = {"assets", "images", "pictures", "pdf", "docx", "html", "json"}
 ASCII_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
@@ -31,23 +33,59 @@ ABS_PATH_RE = re.compile(
 )
 
 
-def verify_sha256sums(sums_file: Path) -> list[str]:
+def verify_sha256sums(sums_file: Path, *, full_coverage: bool | None = None) -> list[str]:
     errs = []
-    base = sums_file.parent
-    for ln in sums_file.read_text(encoding="utf-8").splitlines():
+    if sums_file.is_symlink():
+        return ["SHA256SUMS must be a regular manifest, not a symlink"]
+    sums_file = sums_file.resolve()
+    base = sums_file.parent.resolve()
+    if full_coverage is None:
+        full_coverage = base.name == "05_最终交付" or (base / "delivery_manifest.json").exists()
+    try:
+        lines = read_utf8(sums_file).splitlines()
+    except (OSError, UnicodeError) as exc:
+        return [f"Unreadable SHA256SUMS: {exc}"]
+    listed, targets = set(), set()
+    for ln in lines:
         if not ln.strip():
             continue
         parts = ln.split("  ", 1)
-        if len(parts) != 2:
+        if len(parts) != 2 or not re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
             errs.append(f"Malformed SHA256SUMS line in {sums_file.name}: {ln}")
             continue
         expected, rel = parts
-        target = base / rel
+        normalized = rel.replace("\\", "/")
+        rel_path = PurePosixPath(normalized)
+        if (not rel or rel_path.is_absolute() or PureWindowsPath(rel).drive or
+                ".." in rel_path.parts or ":" in rel or "\x00" in rel):
+            errs.append(f"Unsafe SHA256SUMS path: {rel!r}")
+            continue
+        canonical = rel_path.as_posix()
+        target = (base / canonical).resolve()
+        if not target.is_relative_to(base) or target == sums_file.resolve():
+            errs.append(f"Unsafe/self-referencing SHA256SUMS path: {rel!r}")
+            continue
+        if canonical in listed or target in targets:
+            errs.append(f"Duplicate SHA256SUMS entry: {rel}")
+            continue
+        listed.add(canonical)
+        targets.add(target)
         if not target.is_file():
             errs.append(f"Missing hashed file: {target.relative_to(base.parent)}")
             continue
-        if sha256_file(target) != expected:
+        if sha256_file(target) != expected.lower():
             errs.append(f"SHA-256 mismatch: {target.relative_to(base.parent)}")
+    if not listed:
+        errs.append(f"Empty SHA256SUMS manifest: {sums_file.name}")
+    if full_coverage:
+        for path in base.rglob("*"):
+            if path.is_dir() and path.resolve() != path.absolute():
+                errs.append(f"Delivery directory alias prevents complete coverage: {path.relative_to(base)}")
+            if path.is_file() and path != sums_file:
+                if not path.resolve().is_relative_to(base):
+                    errs.append(f"Delivery file escapes manifest directory: {path.relative_to(base)}")
+                elif path.relative_to(base).as_posix() not in listed:
+                    errs.append(f"Unlisted delivery file: {path.relative_to(base).as_posix()}")
     return errs
 
 
@@ -69,15 +107,163 @@ def validate_web_ready_dir(web_root: Path, project_root: Path) -> list[str]:
         if not ch_dir.is_dir() or not list(ch_dir.glob("*.md")):
             errs.append(f"Missing chapter Markdown slices in: {rel}/chapters/")
         img_dir = sd / "image"
+        if img_dir.resolve() != sd.resolve() / "image":
+            errs.append(f"Web image directory must stay inside the bundle (no directory aliases): {rel}/image")
         if img_dir.is_dir():
             for af in img_dir.iterdir():
                 if af.is_file() and not ASCII_ASSET_RE.match(af.name):
                     errs.append(f"Non-ASCII or invalid web asset filename: {rel}/image/{af.name}")
+        for md_file in [sd / "full.md", *ch_dir.glob("*.md")]:
+            if not md_file.is_file():
+                continue
+            try:
+                for ref in markdown_images(read_utf8(md_file)):
+                    try:
+                        resolve_image_reference(md_file, ref.target, img_dir)
+                    except ValueError as exc:
+                        errs.append(f"{md_file.relative_to(project_root).as_posix()}: {exc}")
+            except (ValueError, UnicodeError) as exc:
+                errs.append(f"Invalid Markdown image references in {md_file.relative_to(project_root).as_posix()}: {exc}")
         # Enforce framework-agnostic / style-free boundary
         for stray in sd.rglob("*"):
             if stray.is_file() and stray.suffix.lower() in (".html", ".htm", ".css"):
                 errs.append(f"Style/HTML file not allowed in style-free web bundle: {stray.relative_to(project_root).as_posix()}")
     return errs
+
+
+QA_STATUSES = {"pass", "warn", "fail", "degraded", "not_run", "unknown"}
+QA_GATE_SUMMARIES = {"format_qa_matrix.json", "gate_audit.json", "quality_review.json"}
+DEFECT_STATUSES = {"open", "resolved", "confirmed", "corrected", "excluded", "accepted", "waived", "reviewed", "closed"}
+
+
+def verify_file_binding(meta: dict, base: Path, project_root: Path) -> list[str]:
+    if not isinstance(meta, dict) or not isinstance(meta.get("path"), str):
+        return ["Invalid file metadata binding"]
+    rel = meta["path"]
+    if Path(rel).is_absolute() or PureWindowsPath(rel).drive:
+        return [f"Absolute file binding: {rel}"]
+    target = (base / rel).resolve()
+    if not target.is_relative_to(project_root.resolve()):
+        return [f"File binding escapes project: {rel}"]
+    if not target.is_file():
+        return [f"Missing bound file: {rel}"]
+    if sha256_file(target) != meta.get("sha256") or target.stat().st_size != meta.get("bytes"):
+        return [f"Stale file binding (SHA-256/bytes mismatch): {rel}"]
+    return []
+
+
+def validate_delivery_manifest(path: Path, project_root: Path) -> list[str]:
+    try:
+        data = json.loads(read_utf8(path))
+    except (OSError, ValueError) as exc:
+        return [f"Invalid delivery_manifest.json: {exc}"]
+    # Legacy Batch 1 manifests may have no schema. New packaging is enforced.
+    if not isinstance(data, dict):
+        return ["delivery_manifest.json must be an object"]
+    if "schema_version" not in data:
+        return []
+    errors = []
+    if data.get("status") not in {"pass", "warn", "degraded"}:
+        errors.append(f"Delivery manifest is not accepted: {data.get('status')}")
+    for group in ("artifacts", "qa"):
+        values = data.get(group)
+        if not isinstance(values, list) or not values:
+            errors.append(f"Delivery manifest has no {group} file bindings")
+            continue
+        for meta in values:
+            errors.extend(verify_file_binding(meta, path.parent, project_root))
+    return errors
+
+
+def validate_qa_summary(path: Path, project_root: Path, *, active_formats: tuple[str, ...] | None = None) -> list[str]:
+    """Validate measured status fields, placeholders and optional build bindings.
+
+    Gate/review documents need a summary status. Data-only ledgers (metrics,
+    defects, timings and indices) need not invent a gate status, but any status
+    they do declare is checked. Init-stage validation never calls this function.
+    """
+    errors = []
+    rel = path.relative_to(project_root).as_posix()
+    try:
+        data = json.loads(read_utf8(path))
+    except (ValueError, UnicodeError, OSError) as exc:
+        return [f"Invalid QA JSON ({rel}): {exc}"]
+    if not isinstance(data, dict) or not data:
+        return [f"QA summary must be a nonempty object: {rel}"]
+    if path.name in QA_GATE_SUMMARIES and "status" not in data:
+        errors.append(f"QA gate summary missing status: {rel}")
+
+    formats = active_formats or resolve_delivery_formats(project_root, qa=data)
+    docx_omitted = "docx" not in formats
+
+    def inspect(value, location="", record=False):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                loc = f"{location}.{key}" if location else key
+                if key == "status" or key.endswith("_status"):
+                    allowed = set(QA_STATUSES)
+                    if record and path.name == "source_defects.json":
+                        allowed |= DEFECT_STATUSES
+                    if docx_omitted and (location == "docx" or loc.startswith("docx.")):
+                        allowed.add("skipped")
+                    elif docx_omitted and value.get("name") in {"docx.missing_images", "docx.literal_dollar", "docx.literal_frac", "docx.empty_omml_slots", "docx.raw_callout_tags", "docx.html_table_warnings", "docx.render_qa"}:
+                        allowed.add("skipped")
+                    if not isinstance(item, str) or item.lower() not in allowed:
+                        errors.append(f"Invalid QA status at {rel}:{loc}: {item!r}")
+                    elif item.lower() == "fail":
+                        errors.append(f"Failing QA status at {rel}:{loc}")
+                    elif not location and path.name in QA_GATE_SUMMARIES and item.lower() in {"not_run", "unknown"}:
+                        errors.append(f"QA gate has not run: {rel}:{loc}")
+                elif key.lower() == "pending" and item:
+                    errors.append(f"Pending QA placeholder at {rel}:{loc}")
+                inspect(item, loc, record or isinstance(item, (list, dict)))
+        elif isinstance(value, list):
+            for i, item in enumerate(value):
+                inspect(item, f"{location}[{i}]", True)
+        elif isinstance(value, str) and value.strip().lower() in {"pending", "todo", "tbd"}:
+            errors.append(f"Pending QA placeholder at {rel}:{location}")
+
+    inspect(data)
+    if isinstance(data.get("summaries"), list):
+        for meta in data["summaries"]:
+            errors.extend(verify_file_binding(meta, path.parent, project_root))
+    if "audit_evidence" in data:
+        errors.extend(verify_file_binding(data["audit_evidence"], path.parent, project_root))
+        if isinstance(data.get("audit"), dict):
+            for meta in data["audit"].get("inputs", {}).values():
+                errors.extend(verify_file_binding(meta, path.parent, project_root))
+    if "source_md_sha256" in data:
+        digest = data["source_md_sha256"]
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            errors.append(f"Invalid source_md_sha256 in {rel}")
+        if data.get("binding_base") != "qa_file_parent":
+            errors.append(f"QA bindings must be relative to the QA file parent: {rel}; use build_deliverables --qa-out")
+        expected_artifact_keys = {
+            {"md": "markdown", "pdf": "pdf", "docx": "docx", "json": "json"}[fmt]
+            for fmt in formats
+        }
+        artifacts = data.get("artifacts")
+        if not isinstance(artifacts, dict) or not expected_artifact_keys.issubset(artifacts):
+            errors.append(f"QA artifact bindings are incomplete: {rel}")
+            artifacts = {}
+        for name, meta in {"source_md": data.get("source_md"), **artifacts}.items():
+            if not isinstance(meta, dict) or not isinstance(meta.get("path"), str) or not isinstance(meta.get("sha256"), str):
+                errors.append(f"Invalid QA file binding {rel}:{name}")
+                continue
+            target = (path.parent / meta["path"]).resolve()
+            if Path(meta["path"]).is_absolute() or not target.is_relative_to(project_root.resolve()):
+                errors.append(f"QA binding escapes project: {rel}:{name}")
+            elif not target.is_file():
+                errors.append(f"Missing QA-bound file: {rel}:{name}")
+            elif sha256_file(target) != meta["sha256"] or target.stat().st_size != meta.get("bytes"):
+                errors.append(f"Stale QA file binding (SHA-256/bytes mismatch): {rel}:{name}")
+            if name == "source_md" and meta["sha256"] != digest:
+                errors.append(f"Source Markdown hash binding mismatch: {rel}")
+    if all(key in data for key in ("markdown", "pdf", "print_stage_html")) and ("docx" in data or docx_omitted):
+        from build_deliverables import evaluate_qa_gates
+        if evaluate_qa_gates({**data, "formats": data.get("formats", list(formats))})["status"] == "fail":
+            errors.append(f"Measured QA gates fail despite declared summary status: {rel}")
+    return errors
 
 
 def main() -> int:
@@ -107,7 +293,7 @@ def main() -> int:
         errors.append("Missing 00_原始扫描件/source_manifest.json")
     else:
         try:
-            sm = json.loads(src_manifest_p.read_text(encoding="utf-8"))
+            sm = json.loads(read_utf8(src_manifest_p))
             source_book_title = sm.get("book_title")
         except Exception as e:
             errors.append(f"Invalid JSON in source_manifest.json: {e}")
@@ -125,7 +311,7 @@ def main() -> int:
         errors.append("Missing 01_工程/00_共享/project_manifest.json")
     else:
         try:
-            pm = json.loads(pm_p.read_text(encoding="utf-8"))
+            pm = json.loads(read_utf8(pm_p))
             route = pm.get("route", {}).get("ocr_route")
             manifest_book_name = pm.get("book", {}).get("basename")
         except Exception as e:
@@ -162,7 +348,7 @@ def main() -> int:
             continue
         rel = jf.relative_to(root).as_posix()
         try:
-            raw = jf.read_text(encoding="utf-8")
+            raw = read_utf8(jf)
             json.loads(raw)
         except Exception as e:
             errors.append(f"Invalid JSON ({rel}): {e}")
@@ -170,27 +356,35 @@ def main() -> int:
         if ABS_PATH_RE.search(raw):
             errors.append(f"Absolute path leak in manifest: {rel}")
 
-    # 6. Delivery-stage checks (4 pure formats + QA summaries; prefer book.basename from project_manifest.json)
+    # 6. Delivery-stage checks (format-aware: 3-format default or explicit 4-format opt-in; prefer book.basename from project_manifest.json)
     book = (manifest_book_name or source_book_title or root.name).strip()
     if args.stage == "delivery":
         deliv = root / "05_最终交付"
-        for f in [f"{book}.pdf", f"{book}.docx", f"{book}.json", "delivery_manifest.json", "SHA256SUMS.txt"]:
+        active_formats = resolve_delivery_formats(root)
+        required_files = [*format_artifact_paths(book, active_formats), "delivery_manifest.json", "SHA256SUMS.txt"]
+        for f in required_files:
             if not (deliv / f).is_file():
                 errors.append(f"Missing final deliverable: 05_最终交付/{f}")
-        if not (deliv / "markdown-with-picture" / f"{book}.md").is_file():
-            errors.append(f"Missing final Markdown: 05_最终交付/markdown-with-picture/{book}.md")
         if (deliv / "SHA256SUMS.txt").is_file():
-            errors.extend(verify_sha256sums(deliv / "SHA256SUMS.txt"))
+            errors.extend(verify_sha256sums(deliv / "SHA256SUMS.txt", full_coverage=True))
+        if (deliv / "delivery_manifest.json").is_file():
+            errors.extend(validate_delivery_manifest(deliv / "delivery_manifest.json", root))
 
         qa = root / "06_归档QA"
         for qf in ["format_qa_matrix.json", "gate_audit.json", "quality_review.json", "source_defects.json", "artifact_metrics.json", "stage_timings.json", "ocr_telemetry_summary.json", "audit_index.json"]:
             if not (qa / qf).is_file():
                 errors.append(f"Missing QA summary: 06_归档QA/{qf}")
+            else:
+                errors.extend(validate_qa_summary(qa / qf, root, active_formats=active_formats))
+        required_qa = {"format_qa_matrix.json", "gate_audit.json", "quality_review.json", "source_defects.json", "artifact_metrics.json", "stage_timings.json", "ocr_telemetry_summary.json", "audit_index.json"}
+        for extra in qa.glob("*.json"):
+            if extra.name not in required_qa and extra.name != "agent_token_usage.json":
+                errors.extend(validate_qa_summary(extra, root, active_formats=active_formats))
 
         # Pure local route must not include cloud_ocr_quota in agent_token_usage.json
         atu = qa / "agent_token_usage.json"
         if route == "local" and atu.is_file():
-            if "cloud_ocr_quota" in atu.read_text(encoding="utf-8"):
+            if "cloud_ocr_quota" in read_utf8(atu):
                 errors.append("Local route agent_token_usage.json must not contain cloud_ocr_quota")
 
     # 7. Optional opt-in 07_网页与知识库准备/ validation (only if user opted in)

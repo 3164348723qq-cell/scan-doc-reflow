@@ -10,8 +10,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import json
+import os
 import re
 import shutil
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,10 +22,10 @@ from pathlib import Path
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 
 BROWSER_CANDIDATES = [
-    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
     r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
 ]
@@ -30,6 +33,29 @@ BROWSER_CANDIDATES = [
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def read_utf8(path: Path | str) -> str:
+    """Read user text as UTF-8, accepting a single leading UTF-8 BOM."""
+    with Path(path).open(encoding="utf-8-sig", newline="") as stream:
+        return stream.read()
+
+
+def utf8_env(extra: dict | None = None) -> dict:
+    """Keep Python child processes independent of a Windows GBK console locale."""
+    return {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8:replace", **(extra or {})}
+
+
+def configure_utf8_console() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+POWERSHELL_UTF8 = "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); $OutputEncoding = [Console]::OutputEncoding; "
+
+
+configure_utf8_console()
 
 
 def sha256_file(path: Path) -> str:
@@ -72,11 +98,37 @@ def find_browser() -> str | None:
     for p in BROWSER_CANDIDATES:
         if Path(p).is_file():
             return p
-    for cmd in ("msedge", "google-chrome", "chromium", "chromium-browser", "chrome"):
+    for cmd in ("google-chrome", "chromium", "chromium-browser", "chrome", "msedge"):
         hit = shutil.which(cmd)
         if hit:
             return hit
     return None
+
+
+def run_windows_browser_start_process(
+    browser: str, browser_args: list[str], *, env: dict | None = None, timeout: int = 180
+) -> subprocess.CompletedProcess:
+    """Launch Chrome/Edge via PowerShell Start-Process -Wait when direct GUI stub returns early."""
+    ps_script = (
+        "$a = $env:SDR_BROWSER_ARGS | ConvertFrom-Json; "
+        "$p = Start-Process -FilePath $env:SDR_BROWSER_EXE -ArgumentList $a "
+        "-WindowStyle Hidden -Wait -PassThru; "
+        "exit $p.ExitCode"
+    )
+    merged_env = {
+        **(env or os.environ),
+        "SDR_BROWSER_EXE": str(browser),
+        "SDR_BROWSER_ARGS": json.dumps(browser_args, ensure_ascii=False),
+    }
+    return subprocess.run(
+        ["powershell", "-NoProfile", "-Command", ps_script],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+        errors="replace",
+        env=merged_env,
+        timeout=timeout,
+    )
 
 
 def find_libreoffice() -> str | None:

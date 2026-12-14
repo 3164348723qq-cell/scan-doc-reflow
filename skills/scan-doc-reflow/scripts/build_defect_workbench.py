@@ -24,6 +24,9 @@ from pathlib import Path
 
 import pymupdf
 
+from _common import read_utf8, sha256_file
+from _metadata import load_json, locked_source
+
 WORKBENCH_SERVER_PY = r'''#!/usr/bin/env python3
 """Local auto-save & batch-export micro-server for 04_原书疑点核对."""
 from __future__ import annotations
@@ -59,7 +62,7 @@ def now_iso() -> str:
 
 def load_json(path: Path, default):
     if path.is_file():
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8-sig"))
     return default
 
 
@@ -1234,28 +1237,106 @@ fi
 '''
 
 
-def detect_reflowed_pdf(root: Path, book_title: str) -> Path | None:
+def validate_reflowed_binding(root: Path, pdf: Path, book_title: str, expected_version: str | None = None) -> dict:
+    root, pdf = root.resolve(), pdf.resolve()
+    if not pdf.is_relative_to(root) or not pdf.is_file():
+        raise ValueError("Reflowed PDF must exist inside the project")
+    companion = pdf.with_suffix(".json")
+    if not companion.is_file():
+        raise ValueError(f"Unverified reflowed PDF: missing build binding {companion.name}")
+    data = load_json(companion)
+    binding = data.get("build_binding", {})
+    if not isinstance(binding, dict) or data.get("book_title") != book_title or binding.get("book") != book_title:
+        raise ValueError("Reflowed PDF project/book binding mismatch")
+    if expected_version is not None and binding.get("version") != expected_version:
+        raise ValueError("Stale reflowed PDF: version mismatch")
+    if binding.get("pdf_sha256") != sha256_file(pdf):
+        raise ValueError("Stale reflowed PDF: PDF hash mismatch")
+    source = locked_source(root, required=True)
+    if binding.get("source_pdf") != source:
+        raise ValueError("Stale reflowed PDF: source PDF binding mismatch")
+    md = binding.get("source_md")
+    if not isinstance(md, dict) or not isinstance(md.get("path"), str):
+        raise ValueError("Unverified reflowed PDF: missing source Markdown binding")
+    md_path = (root / md["path"]).resolve()
+    if Path(md["path"]).is_absolute() or not md_path.is_relative_to(root) or not md_path.is_file() or sha256_file(md_path) != md.get("sha256"):
+        raise ValueError("Stale reflowed PDF: source Markdown changed or missing")
+    if pdf.parent.name == "02_样页审阅" and (not isinstance(expected_version, str) or not expected_version.strip()):
+        raise ValueError("Sample PDF fallback requires --version or current defect/project version metadata")
+    return binding
+
+
+def detect_reflowed_pdf(root: Path, book_title: str, expected_version: str | None = None) -> Path | None:
+    """Use only a named, hash-bound current build; never pick an arbitrary PDF."""
     for sub in ("05_最终交付", "02_样页审阅"):
-        cand = root / sub / f"{book_title}.pdf"
-        if cand.is_file():
-            return cand
-        pdfs = sorted((root / sub).glob("*.pdf")) if (root / sub).is_dir() else []
-        if pdfs:
-            return pdfs[0]
+        candidate = root / sub / f"{book_title}.pdf"
+        if candidate.is_file():
+            validate_reflowed_binding(root, candidate, book_title, expected_version)
+            return candidate
+        if (root / sub).is_dir() and any((root / sub).glob("*.pdf")):
+            raise ValueError(f"Unverified PDFs in {sub}; use --reflowed-pdf with a current build binding")
     return None
 
 
-def map_defects_to_reflowed_pdf(items: list[dict], pdf_path: Path, out_dir: Path, dpi: int = 180) -> dict[str, list[int]]:
+def prepare_source_page_images(root: Path, items: list[dict], pages: Path, dpi: int = 180) -> list[dict]:
+    """Reuse only hash-bound renders. Unbound/stale pointer images are rerendered."""
+    if not items:
+        return []
+    source = locked_source(root, required=True)
+    cache_path = pages.parent / "source_page_cache.json"
+    try:
+        cache = load_json(cache_path) if cache_path.is_file() else {}
+    except (ValueError, OSError):
+        cache = {}
+    records, warnings = {}, []
+    pages.mkdir(parents=True, exist_ok=True)
+    with pymupdf.open(root / source["path"]) as document:
+        for item in items:
+            page = item.get("pdf_page")
+            if type(page) is not int or not 1 <= page <= len(document):
+                raise ValueError(f"Invalid source pdf_page for {item.get('defect_id')}")
+            filename = f"source_p{page:04d}.png"
+            output = pages / filename
+            pointers = item.get("pointers", {})
+            src_rel = pointers.get("source_image_rel")
+            pointer = (root / src_rel).resolve() if isinstance(src_rel, str) else None
+            if pointer and not pointer.is_relative_to(root.resolve()):
+                raise ValueError("Source image pointer escapes project")
+            valid_pointer = (pointer and pointer.is_file() and pointers.get("source_pdf_sha256") == source["sha256"]
+                             and pointers.get("source_image_sha256") == sha256_file(pointer)
+                             and pointers.get("source_pdf_page") == page)
+            expected = {"source_pdf_sha256": source["sha256"], "pdf_page": page, "dpi": dpi,
+                        "pointer_sha256": sha256_file(pointer) if valid_pointer else None}
+            old = records.get(filename, cache.get(filename, {}))
+            fresh = (isinstance(old, dict) and all(old.get(k) == v for k, v in expected.items())
+                     and output.is_file() and old.get("image_sha256") == sha256_file(output))
+            if not fresh:
+                if valid_pointer:
+                    shutil.copy2(pointer, output)
+                else:
+                    document[page - 1].get_pixmap(dpi=dpi).save(output)
+                warnings.append({"page": page, "issue": "source_page_cache_refreshed",
+                                 "reason": "stale_or_unbound_image", "method": "verified_pointer" if valid_pointer else "locked_pdf_render"})
+            records[filename] = {**expected, "image_sha256": sha256_file(output)}
+            item["workbench_page_image"] = filename
+    cache_path.write_text(json.dumps(records, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return warnings
+
+
+def map_defects_to_reflowed_pdf(items: list[dict], pdf_path: Path, out_dir: Path, dpi: int = 180,
+                                *, book_map: dict | None = None) -> dict[str, list[int]]:
     """Locate which reflowed PDF page(s) correspond to each defect_id, and render only those pages."""
+    from _provenance import resolve_printed_folio
+
     out_dir.mkdir(parents=True, exist_ok=True)
     doc = pymupdf.open(str(pdf_path))
-    page_texts = [pg.get_text("text") for pg in doc]
+    page_texts = [pg.get_text("text", sort=True) for pg in doc]
 
     # Probe ONLY leading front-matter pages for an optional front defect summary table,
     # stopping immediately once actual body page markers appear (never mis-triggers on body/appendix text).
     body_start_idx = 0
     front_probe_limit = min(5, max(0, len(page_texts) - 1))
-    page_marker_re = re.compile(r"(?:原笔记|原书)\s*p\.\d+\b")
+    page_marker_re = re.compile(r"(?:原笔记|原书)(?:\s+(前言|目录))?\s*p\.(\d+)\b")
     for idx in range(front_probe_limit):
         txt = page_texts[idx]
         if page_marker_re.search(txt):
@@ -1263,17 +1344,23 @@ def map_defects_to_reflowed_pdf(items: list[dict], pdf_path: Path, out_dir: Path
         if any(kw in txt for kw in ("疑点汇总", "疑点核对状态", "原书疑点清单", "待确认疑点汇总")):
             body_start_idx = idx + 1
 
-    # Pre-index original page spans in reflowed PDF using 〔原笔记 p.X〕 / 〔原书 p.X〕 markers
+    # Pre-index original page spans in reflowed PDF using 〔原笔记 p.X〕 / 〔原书 [前言|目录] p.X〕 markers
+    ns_page_spans: dict[tuple[str, int], list[int]] = {}
     orig_page_spans: dict[int, list[int]] = {}
     last_end_page = body_start_idx + 1
     for idx in range(body_start_idx, len(page_texts)):
-        for m in re.finditer(r"(?:原笔记|原书)\s*p\.(\d+)\b", page_texts[idx]):
-            orig_no = int(m.group(1))
+        for m in page_marker_re.finditer(page_texts[idx]):
+            ns = (m.group(1) or "").strip()
+            orig_no = int(m.group(2))
             end_p = idx + 1
             start_p = min(last_end_page, end_p)
-            orig_page_spans[orig_no] = list(range(start_p, end_p + 1))
+            span = list(range(start_p, end_p + 1))
+            ns_page_spans[(ns, orig_no)] = span
+            if not ns or orig_no not in orig_page_spans:
+                orig_page_spans[orig_no] = span
             last_end_page = end_p + 1 if end_p < len(page_texts) else end_p
 
+    compact_pages = [re.sub(r"\s+", "", t).casefold() for t in page_texts]
     needed_pages: set[int] = set()
     mapping: dict[str, list[int]] = {}
 
@@ -1288,11 +1375,31 @@ def map_defects_to_reflowed_pdf(items: list[dict], pdf_path: Path, out_dir: Path
             if did_re.search(page_texts[idx]):
                 hits.append(idx + 1)
 
-        # Priority 2: fallback to exact reflowed span of original page p.X
-        if not hits and orig_p in orig_page_spans:
-            hits = list(orig_page_spans[orig_p])
+        # Priority 2: explicit text probe if supplied on defect item
+        probe = it.get("reflowed_probe")
+        if not hits and isinstance(probe, str) and probe.strip():
+            needle = re.sub(r"\s+", "", probe).casefold()
+            for idx in range(body_start_idx, len(compact_pages)):
+                if needle in compact_pages[idx]:
+                    hits.append(idx + 1)
 
-        # Priority 3: fallback to any body page mentioning the section heading prefix
+        # Priority 3: explicit printed_page/namespace or book_map folio mapping, else direct source page fallback
+        if not hits:
+            if isinstance(it.get("printed_page"), int):
+                folio_ns = str(it.get("folio_namespace") or "").strip()
+                folio_no = int(it["printed_page"])
+                hits = list(ns_page_spans.get((folio_ns, folio_no)) or orig_page_spans.get(folio_no) or [])
+            elif isinstance(orig_p, int):
+                folio = resolve_printed_folio(orig_p, book_map) if book_map else {"printed_page": orig_p, "namespace": ""}
+                f_ns, f_no = folio.get("namespace", ""), folio.get("printed_page")
+                if isinstance(f_no, int) and (f_ns, f_no) in ns_page_spans:
+                    hits = list(ns_page_spans[(f_ns, f_no)])
+                elif isinstance(f_no, int) and not f_ns and f_no in orig_page_spans:
+                    hits = list(orig_page_spans[f_no])
+                elif orig_p in orig_page_spans:
+                    hits = list(orig_page_spans[orig_p])
+
+        # Priority 4: fallback to any body page mentioning the section heading prefix
         if not hits and it.get("section"):
             sec_key = it["section"].split()[-1][:8]
             for idx in range(body_start_idx, len(page_texts)):
@@ -1315,7 +1422,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Build 04_原书疑点核对 HTML workbench with Original | Reflowed PDF dual view.")
     parser.add_argument("--project", required=True, help="Project root directory")
     parser.add_argument("--defects", default=None, help="Path to source_defects.json")
-    parser.add_argument("--reflowed-pdf", default=None, help="Path to reflowed PDF (auto-detected from 05_最终交付 or 02_样页审阅 if omitted)")
+    parser.add_argument("--reflowed-pdf", default=None, help="Project-local reflowed PDF with current build binding")
+    parser.add_argument("--version", help="Expected build version (defaults to defect/project metadata when present)")
+    parser.add_argument("--allow-unverified-reflowed", action="store_true", help="Explicit --reflowed-pdf override; requires --override-reason")
+    parser.add_argument("--override-reason", help="Provenance/reason for accepting an unverified PDF")
     parser.add_argument("--pdf-dpi", type=int, default=180, help="Render DPI for reflowed PDF pages")
     args = parser.parse_args()
 
@@ -1329,16 +1439,33 @@ def main() -> int:
     reflowed_dir = wb_dir / "reflowed_pages"
     pages_dir.mkdir(parents=True, exist_ok=True)
 
-    ssot = json.loads(defects_path.read_text(encoding="utf-8"))
+    ssot = json.loads(read_utf8(defects_path))
     book_title = ssot.get("book_title", root.name)
     items = ssot.get("items", [])
+    for item in items:
+        for key in ("reflowed_pdf_pages", "workbench_reflowed_images", "active_reflowed_page", "active_reflowed_image"):
+            item.pop(key, None)
+    pm_path = root / "01_工程" / "00_共享" / "project_manifest.json"
+    pm = load_json(pm_path) if pm_path.is_file() else {}
+    expected_version = args.version if args.version is not None else ssot.get("version", pm.get("book", {}).get("version"))
+    if args.allow_unverified_reflowed and not (args.reflowed_pdf and args.override_reason and args.override_reason.strip()):
+        parser.error("--allow-unverified-reflowed requires --reflowed-pdf and --override-reason")
+    try:
+        reflowed_pdf = Path(args.reflowed_pdf).resolve() if args.reflowed_pdf else detect_reflowed_pdf(root, book_title, expected_version)
+        if reflowed_pdf and (not reflowed_pdf.is_relative_to(root) or not reflowed_pdf.is_file()):
+            raise ValueError("Reflowed PDF must exist inside project")
+        if reflowed_pdf and not args.allow_unverified_reflowed:
+            validate_reflowed_binding(root, reflowed_pdf, book_title, expected_version)
+        image_warnings = prepare_source_page_images(root, items, pages_dir, args.pdf_dpi)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
 
     # Preserve any existing user decisions/notes already saved in defects_state.json
     prev_map = {}
     state_file = wb_dir / "defects_state.json"
     if state_file.is_file():
         try:
-            prev = json.loads(state_file.read_text(encoding="utf-8"))
+            prev = json.loads(read_utf8(state_file))
             prev_map = {x["defect_id"]: x for x in prev.get("items", []) if "defect_id" in x}
         except Exception:
             pass
@@ -1351,20 +1478,12 @@ def main() -> int:
             if prev_map[did].get("human_note") and not it.get("human_note"):
                 it["human_note"] = prev_map[did]["human_note"]
 
-        src_rel = it.get("pointers", {}).get("source_image_rel")
-        if src_rel:
-            src_img = root / src_rel
-            if src_img.is_file():
-                dst_img = pages_dir / src_img.name
-                if not dst_img.exists():
-                    shutil.copy2(src_img, dst_img)
-                it["workbench_page_image"] = src_img.name
-
-    # Map & render reflowed PDF pages
-    reflowed_pdf = Path(args.reflowed_pdf).resolve() if args.reflowed_pdf else detect_reflowed_pdf(root, book_title)
+    # Map & render reflowed PDF pages (reading optional book_map.json for multi-range folio offsets)
+    book_map_path = root / "01_工程" / "00_共享" / "book_map.json"
+    book_map = load_json(book_map_path) if book_map_path.is_file() else None
     reflowed_mapping = {}
     if reflowed_pdf and reflowed_pdf.is_file():
-        reflowed_mapping = map_defects_to_reflowed_pdf(items, reflowed_pdf, reflowed_dir, dpi=args.pdf_dpi)
+        reflowed_mapping = map_defects_to_reflowed_pdf(items, reflowed_pdf, reflowed_dir, dpi=args.pdf_dpi, book_map=book_map)
         for it in items:
             did = it["defect_id"]
             pnos = reflowed_mapping.get(did, [])
@@ -1380,7 +1499,7 @@ def main() -> int:
     pm_path = root / "01_工程" / "00_共享" / "project_manifest.json"
     if pm_path.is_file():
         try:
-            pm = json.loads(pm_path.read_text(encoding="utf-8"))
+            pm = json.loads(read_utf8(pm_path))
             rt = pm.get("route", {})
             if rt.get("ocr_route") == "local":
                 primary_label = f"本地主引擎 ({rt.get('local_primary_engine') or 'Local OCR'}) 片段"
@@ -1394,6 +1513,12 @@ def main() -> int:
     state_payload = {
         "schema_version": "2.0",
         "book_title": book_title,
+        "version": expected_version,
+        "source_page_warnings": image_warnings,
+        "reflowed_verification": {"status": "warn" if args.allow_unverified_reflowed else "pass" if reflowed_pdf else "not_run",
+                                  "override_reason": args.override_reason if args.allow_unverified_reflowed else None,
+                                  "pdf_sha256": sha256_file(reflowed_pdf) if reflowed_pdf else None,
+                                  "sample": bool(reflowed_pdf and reflowed_pdf.parent.name == "02_样页审阅")},
         "primary_label": primary_label,
         "verifier_label": verifier_label,
         "reflowed_pdf_rel": reflowed_pdf.relative_to(root).as_posix() if reflowed_pdf and reflowed_pdf.is_relative_to(root) else None,
@@ -1419,6 +1544,8 @@ def main() -> int:
         "source_pages_copied": len(list(pages_dir.iterdir())),
         "reflowed_pdf": state_payload["reflowed_pdf_rel"],
         "reflowed_mapping": reflowed_mapping,
+        "reflowed_verification": state_payload["reflowed_verification"],
+        "source_page_warnings": image_warnings,
     }, ensure_ascii=False, indent=2))
     return 0
 

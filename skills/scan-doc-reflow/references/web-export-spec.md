@@ -1,6 +1,6 @@
 # 通用知识库与网页开发数据包导出规范（`07_网页与知识库准备/`）
 
-> 本规范为**交付完成后按需触发的可选扩展规范**。常规扫描重排任务默认只产出 `00`–`06` 目录与 `05_最终交付/` 四格式纯净成品（绝不提前建立空的 `07_` 目录）；仅当收工汇报后 Agent 询问、且用户明确表示希望为后续知识库或网页开发做准备时，才运行 `scripts/export_web_ready.py` 按需导出。
+> 本规范为**交付完成后按需触发的可选扩展规范**。常规扫描重排任务默认只产出 `00`–`06` 目录与 `05_最终交付/` 纯净三格式成品（按需可补充 `.docx`，绝不提前建立空的 `07_` 目录）；仅当收工汇报后 Agent 询问、且用户明确表示希望为后续知识库或网页开发做准备时，才运行 `scripts/export_web_ready.py` 按需导出。
 
 ---
 
@@ -9,6 +9,7 @@
 1. **框架无关、零样式绑定**：数据包内**严禁包含**任何 `.html`、`.css`、主题配色、组件代码或特定前端框架（Astro / VitePress / Docusaurus / Next.js）的专有配置。无论后续选用静态站生成器、Obsidian 还是自研前后端，都可直接消费。
 2. **Markdown 为唯一真相源**：导出脚本以 `05_最终交付/markdown-with-picture/<项目名>.md` 与 `image/` 为只读输入源；如后续修改内容，一律回改源 Markdown 再重跑构建与导出，绝不反向改写生成物。
 3. **默认位置与可定制性**：默认按需建立在项目根目录下 `07_网页与知识库准备/<book-slug>/`（与 `05_最终交付/` 彻底解耦）；亦支持通过 `--outdir` 直接导出到外部网站仓库的 `content/` 目录。
+4. **路径与配图安全**：输出路径不能与源 Markdown、源目录、源 `image/` 或项目根目录重叠，项目内仅允许上述 `07_网页与知识库准备/<book-slug>/` 位置。仅传 `--md` 时默认输出到源 Markdown 所在目录的同级 `web-ready-<slug>/`。所有 Markdown 图片必须存在于源 `image/` 内（支持内联与引用式图片）；缺失或越界时构建失败。导出先在同级临时目录完成，再替换受管理文件，构建失败保留已有数据包与输入；输出 `image/`、`chapters/` 等目录别名会被拒绝。校验器同时检查 `full.md` 与 `chapters/*.md` 的图片能否解析到数据包的 `image/` 文件。
 
 ---
 
@@ -35,6 +36,7 @@
 ### 3.1 YAML Frontmatter
 - `full.md` 头部自动写入通用字段：`slug`、`title`、`subject`、`tags`、`source_type`、`page_count`、`verified_badge`、`updated_at`。
 - `chapters/*.md` 头部写入轻量导航字段：`id`、`order`、`title`、`book_slug`、`page_range`、`prev`、`next`。
+- 输入 Markdown / 项目 JSON 接受 UTF-8 BOM，完整剥离已有 YAML frontmatter 后生成新头部。`verified_badge` 只继承与当前交付 Markdown 哈希绑定的同名成品 JSON `meta.badge`，否则为 `待核验`；不从路由清单推断已完成异源校验。构建器元数据／证据参数与 PowerShell、cmd、Bash 编码设置见 [build-and-qa.md](build-and-qa.md)。
 
 ### 3.2 通用语义 Callout 块（GitHub / Obsidian 标准语法）
 在源 Markdown 中可按需使用以下标准 Callout 语法，方便未来网页端做配色卡片与“点击展开解答”：
@@ -55,7 +57,7 @@
 - `build_deliverables.py` 导出 PDF 时会自动渲染为平滑实心出版横线，导出 Word 时保持连续底线不失真。
 
 ### 3.4 KaTeX / `remark-math` 严格公式边界与页码锚点
-- **行内公式**：`$...$` 内侧紧贴内容，**严禁留空格**（写 `$x + 1$`，禁止 `$ x + 1 $`）；`export_web_ready.py` 会自动收紧常见的内侧多余空格。
+- **行内公式**：`$...$` 内侧紧贴内容，**严禁留空格**（写 `$x + 1$`，禁止 `$ x + 1 $`）；`export_web_ready.py` 保留公式原文并在清单中报告边界问题，修正须回到源 Markdown。
 - **独立公式**：`$$` 须**单独占一行**且上下空行。
 - **机器可读页码锚点**：导出时自动在 `〔原书/原笔记 p.N〕` 上方补全标准 HTML 注释 `<!-- page:N -->`，便于前端做“页码显示开关”或原图弹窗联动。
 

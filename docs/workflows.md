@@ -2,9 +2,11 @@
 
 本文档作为仓库主 `README.md` 的详细流程附件，展示 **云端路线 A** 与 **纯本地 OCR 路线 B** 的完整状态机视图，供深度用户与执行 Agent 按需查阅。
 
+实际脚本命令、opt-in `--profile question-bank`、`--author` / `--subject` / `--version` / `--date` / `--meta-json`、证据徽章、核对台绑定与 Windows 编码说明见 [构建与 QA 参考](../skills/scan-doc-reflow/references/build-and-qa.md)。通用默认不施加题库规则；OCR 分片 `--start-page` / `--page-map` 与 resume 溯源见 [P1 说明](p1-reliability.md)。下图是任务流程，未运行的审阅、额度／Token 统计不会由构建器或打包器自动补成通过。
+
 - **橙色节点**：需要用户拍板的 3 个关键决策点；
 - **红色节点**：降级模式与诚实标注分支；
-- **绿色节点**：四格式纯净交付、4 级自适应质检门禁、透明收工汇报与按需可选 07 网页数据包导出。
+- **绿色节点**：默认三格式纯净交付（按需可选 DOCX 与 07 网页数据包）、几何与渲染质检门禁、透明收工汇报。
 
 ---
 
@@ -21,7 +23,7 @@ flowchart TD
     TextCheck -->|"否 / 图片输入"| U1
 
     U1{"【用户决策 ①】确认页序、book_map 与样页数（默认报 总页数 × 10%，支持自定义）"}
-    U1 -->|"确认样页范围"| SampleRun["2. 极速样页小闭环：仅切所选样页上传云端识别 + 针对性校对，生成 02_样页审阅 四格式成品"]
+    U1 -->|"确认样页范围"| SampleRun["2. 极速样页小闭环：仅切所选样页上传云端识别 + 针对性校对，生成 02_样页审阅 默认三格式成品（按需可选 DOCX）"]
     SampleRun --> U2{"【用户决策 ②】审阅样页：定版型风格 + 提前交代避坑与注意事项"}
     U2 -->|"需调整版式"| ReviseSample["旧样页归档至 改版记录/vN_说明/，按意见调整后重出样页"]
     ReviseSample --> U2
@@ -50,11 +52,12 @@ flowchart TD
     U3 --> ApplyFix["Agent 二次核验红圈局部裁片防误读 → 按锚点批量回填修正并同步疑点状态"]
     ApplyFix --> BuildFinal
 
-    BuildFinal["6. 生成 05_最终交付 纯净四格式（PDF / 原生 OMML DOCX / JSON / MD+image；打印 HTML 退回 byproducts）与 SHA256SUMS"]
-    BuildFinal --> QA["4 级自适应门禁：PDF/MD/填空横线/Callout 核验 + Word XML 静态全检 + 自动探测 Word / WPS / LibreOffice 静默渲染"]
-    QA -->|"发现渲染或公式异常"| FixQA["单向回改 Markdown 或 --print-css，严禁手改 print_stage.html"]
+    BuildFinal["6. build_deliverables --qa-out：默认 PDF/JSON/MD+image（按需可选 DOCX）；打印 HTML 在 byproducts"]
+    BuildFinal --> QA["PDF/HTML/表格几何/填空横线硬门禁（启用 DOCX 时追加 XML 全检 + Office 静默渲染）"]
+    QA -->|"发现渲染或公式异常"| FixQA["单向回改 Markdown 或 --print-css / --theme-css，严禁手改 print_stage.html"]
     FixQA --> BuildFinal
-    QA -->|"全部通过"| Report(["完成交付：回报四格式成品 + 有效耗时 + 云端额度 + Agent Token（亿），并询问是否按需导出 07_网页与知识库准备"])
+    QA -->|"实测检查完成"| Package["audit_deliverables → package_delivery：QA 归档 + manifest + 完整 SHA256SUMS；validate_project --stage delivery"]
+    Package -->|"检查状态与证据"| Report(["完成交付：如实报告 pass/warn/degraded/not_run + 耗时 + 已测额度/Token；询问可选 DOCX 与 07 网页包"])
 
     style U1 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
     style U2 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
@@ -80,7 +83,7 @@ flowchart TD
     TextLayer -->|"否 / 图片输入"| U1
 
     U1{"【用户决策 ①】确认页序、book_map 与样页数（默认报 总页数 × 10%，支持自定义）"}
-    U1 -->|"确认样页范围"| SampleRun["2. 极速样页小闭环：仅对所选样页运行本地 OCR（跑完即释显存），生成 02_样页审阅 四格式成品"]
+    U1 -->|"确认样页范围"| SampleRun["2. 极速样页小闭环：仅对所选样页运行本地 OCR（跑完即释显存），生成 02_样页审阅 默认三格式成品（按需可选 DOCX）"]
     SampleRun --> U2{"【用户决策 ②】审阅样页：定版型 + 提前交代避坑注意事项 + 敲定 B1/B2 主副策略"}
     U2 -->|"需调整版式"| ReviseSample["上一版归档至 改版记录/vN_说明/，按意见调整后重出样页"]
     ReviseSample --> U2
@@ -105,11 +108,12 @@ flowchart TD
     U3 --> ApplyFix["Agent 二次核验红圈局部裁片防误读 → 按锚点批量回填修正并同步疑点状态"]
     ApplyFix --> BuildFinal
 
-    BuildFinal["6. 生成 05_最终交付 纯净四格式（PDF / 原生 OMML DOCX / JSON / MD+image；打印 HTML 退回 byproducts）与 SHA256SUMS"]
-    BuildFinal --> QA["4 级自适应门禁：PDF/MD/填空横线/Callout 核验 + Word XML 静态全检 + 自动探测 Word / WPS / LibreOffice 静默渲染"]
-    QA -->|"发现渲染或公式异常"| FixQA["单向回改 Markdown 或 --print-css，严禁手改 print_stage.html"]
+    BuildFinal["6. build_deliverables --qa-out：默认 PDF/JSON/MD+image（按需可选 DOCX）；打印 HTML 在 byproducts"]
+    BuildFinal --> QA["PDF/HTML/表格几何/填空横线硬门禁（启用 DOCX 时追加 XML 全检 + Office 静默渲染）"]
+    QA -->|"发现渲染或公式异常"| FixQA["单向回改 Markdown 或 --print-css / --theme-css，严禁手改 print_stage.html"]
     FixQA --> BuildFinal
-    QA -->|"全部通过"| Done(["完成交付：回报四格式成品 + 有效耗时 + Agent 与本地 Token（亿，无云端额度），并询问是否按需导出 07_网页与知识库准备"])
+    QA -->|"实测检查完成"| Package["audit_deliverables → package_delivery：QA 归档 + manifest + 完整 SHA256SUMS；validate_project --stage delivery"]
+    Package -->|"检查状态与证据"| Done(["完成交付：如实报告 pass/warn/degraded/not_run + 已测耗时/Token（无云端额度）；询问可选 DOCX 与 07 网页包"])
 
     style U1 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
     style U2 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
@@ -119,3 +123,9 @@ flowchart TD
     style QA fill:#f0fdf4,stroke:#16a34a,stroke-width:2px,color:#166534
     style Done fill:#dcfce7,stroke:#15803d,stroke-width:2px,color:#14532d
 ```
+
+## 3. 实际构建与验收状态
+
+使用 [参考中的四步命令](../skills/scan-doc-reflow/references/build-and-qa.md#构建--内容审计--打包--验收)：构建器写 `--qa-out .../build_qa.json`，内容审计写 `--out .../content_audit.json`，打包器读取两者，最后交付验证检查全覆盖哈希和 QA 绑定。`fail` 阻断；`warn` 是提示，`degraded` 表示能力降级，`not_run` 表示分项未执行。未安装 Office 渲染器是降级，已安装引擎全部渲染失败是失败，不能当作普通降级通过。
+
+异源徽章依据 `--verification-json` 的实际范围和源 Markdown／书名／版本绑定；只抽检的证据标为异源抽检，无证据为待核验。历史样页接入需要有效绑定或带原因的显式覆盖，原图缓存失配会从锁定 PDF 重渲染。显示日期由 `--date` / meta-json 提供，实际构建时间只记录在审计时间戳中。

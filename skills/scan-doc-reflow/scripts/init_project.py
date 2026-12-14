@@ -22,6 +22,7 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 from _common import composite_on_white_rgb, list_source_images, now_iso, sha256_file
+from _metadata import DEFAULT_DELIVERY_FORMATS, parse_formats_spec
 
 
 def audit_pdf_text_layer(pdf_path: Path) -> dict:
@@ -135,8 +136,12 @@ def main() -> int:
     parser.add_argument("--provider", default="PaddleOCR", help="Cloud OCR provider name for route a")
     parser.add_argument("--local-primary", default=None, help="Local primary OCR engine name for route b (e.g. PaddleOCR-VL-1.6)")
     parser.add_argument("--verifier", default=None, help="Verification stage name (e.g. 本地异源校验 or 脚本与结构校验)")
+    parser.add_argument("--formats", default=None, help="Comma-separated delivery formats (default: pdf,json,md; add docx if requested)")
+    parser.add_argument("--include-docx", action="store_true", help="Opt in to generating/validating editable .docx alongside PDF, JSON, and Markdown")
     parser.add_argument("--force", action="store_true", help="Allow initializing into an existing empty/target dir")
     args = parser.parse_args()
+
+    formats = list(parse_formats_spec("pdf,docx,json,md" if args.include_docx else args.formats) if (args.include_docx or args.formats) else DEFAULT_DELIVERY_FORMATS)
 
     src = Path(args.source).resolve()
     root = Path(args.out).resolve()
@@ -262,6 +267,10 @@ def main() -> int:
             "local_verifier": verifier_name,
             "independent_engine": independent_engine,
             "delivery_cross_verify_badge": badge,
+        },
+        "delivery": {
+            "formats": formats,
+            "docx_optional": "docx" not in formats,
         },
         "paths": {
             "shared_rel": "01_工程/00_共享",

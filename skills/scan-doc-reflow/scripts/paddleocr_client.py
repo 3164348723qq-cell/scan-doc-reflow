@@ -24,7 +24,9 @@ SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from _common import now_iso
+from _common import now_iso, read_utf8
+from _layout_utils import normalize_paddleocr_blocks
+from _provenance import fragment_blocks, resolve_page_map
 
 API_URL = "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs"
 
@@ -85,7 +87,8 @@ def cmd_check(token: str) -> int:
     return 1
 
 
-def download_results(result_payload: dict, outdir: Path) -> dict:
+def download_results(result_payload: dict, outdir: Path, *, start_page: int = 1,
+                     page_map=None, part_id: str = "part-1") -> dict:
     """Download JSONL/JSON results and extract per-page Markdown and images into `image/`."""
     outdir.mkdir(parents=True, exist_ok=True)
     pages_dir = outdir / "pages"
@@ -111,52 +114,70 @@ def download_results(result_payload: dict, outdir: Path) -> dict:
     downloaded_images = 0
     failed_images: list[dict] = []
     raw_records = []
+    page_provenance, blocks = [], []
 
     if jsonl_url:
         resp = get_with_retry(jsonl_url, timeout=120, retries=3)
         (outdir / "paddleocr_raw.jsonl").write_bytes(resp.content)
         lines = [ln for ln in resp.text.splitlines() if ln.strip()]
-        for line in lines:
-            obj = json.loads(line)
-            raw_records.append(obj)
+        raw_records = [json.loads(line) for line in lines]
+        items = []
+        for obj in raw_records:
             # PaddleOCR-VL v2 JSONL structure: obj["result"]["layoutParsingResults"]
             res_block = obj.get("result", obj)
             layout_results = res_block.get("layoutParsingResults")
             if isinstance(layout_results, list):
-                for item in layout_results:
-                    page_idx = len(page_markdowns) + 1
-                    md_obj = item.get("markdown", {})
-                    md_text = md_obj.get("text", "") if isinstance(md_obj, dict) else str(md_obj)
-                    md_images = md_obj.get("images", {}) if isinstance(md_obj, dict) else {}
-                    for img_rel, img_url in md_images.items():
-                        if isinstance(img_url, str) and img_url.startswith("http"):
-                            safe_name = f"p{page_idx:04d}_{Path(img_rel).name}"
-                            local_img = image_dir / safe_name
-                            try:
-                                ir = get_with_retry(img_url, timeout=60, retries=3)
-                                local_img.write_bytes(ir.content)
-                                md_text = md_text.replace(img_rel, f"image/{safe_name}")
-                                downloaded_images += 1
-                            except Exception as exc:
-                                failed_images.append({
-                                    "page": page_idx,
-                                    "img_rel": img_rel,
-                                    "error": str(exc)[:240],
-                                })
-                                print(
-                                    f"[WARN] p{page_idx:04d} failed to download image {img_rel}: {exc}",
-                                    file=sys.stderr,
-                                    flush=True,
-                                )
-                    (pages_dir / f"page_{page_idx:04d}.md").write_text(md_text, encoding="utf-8")
-                    page_markdowns.append((page_idx, md_text))
+                items.extend(layout_results)
+        page_provenance = resolve_page_map(len(items), start_page=start_page, page_map=page_map, part_id=part_id)
+        for item in items:
+            page_idx = len(page_markdowns) + 1
+            md_obj = item.get("markdown", {})
+            md_text = md_obj.get("text", "") if isinstance(md_obj, dict) else str(md_obj)
+            md_images = md_obj.get("images", {}) if isinstance(md_obj, dict) else {}
+            for img_rel, img_url in md_images.items():
+                if isinstance(img_url, str) and img_url.startswith("http"):
+                    safe_name = f"p{page_idx:04d}_{Path(img_rel).name}"
+                    local_img = image_dir / safe_name
+                    try:
+                        ir = get_with_retry(img_url, timeout=60, retries=3)
+                        local_img.write_bytes(ir.content)
+                        md_text = md_text.replace(img_rel, f"image/{safe_name}")
+                        downloaded_images += 1
+                    except Exception as exc:
+                        failed_images.append({
+                            "page": page_idx,
+                            "img_rel": img_rel,
+                            "error": str(exc)[:240],
+                        })
+                        print(
+                            f"[WARN] p{page_idx:04d} failed to download image {img_rel}: {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+            (pages_dir / f"page_{page_idx:04d}.md").write_text(md_text, encoding="utf-8")
+            ref = page_provenance[page_idx - 1]
+            blocks.extend(fragment_blocks(md_text, ref))
+            page_markdowns.append((ref["source_pdf_page"], md_text))
 
         (outdir / "paddleocr_result.json").write_text(
             json.dumps(raw_records, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
 
+    page_md_map = {src_page: txt for src_page, txt in page_markdowns}
+    normalized_blocks, table_candidates = normalize_paddleocr_blocks(raw_records, page_provenance, page_md_map)
+    (outdir / "normalized_blocks.jsonl").write_text(
+        "".join(json.dumps(b, ensure_ascii=False) + "\n" for b in normalized_blocks),
+        encoding="utf-8",
+    )
+    (outdir / "cross_page_table_candidates.json").write_text(
+        json.dumps({"schema_version": "1.0", "candidates": table_candidates}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
     full_md_parts = [f"<!-- page:{idx} -->\n\n{txt.strip()}\n" for idx, txt in page_markdowns]
     (outdir / "document.md").write_text("\n\n---\n\n".join(full_md_parts) + "\n", encoding="utf-8")
+    (outdir / "provenance.json").write_text(json.dumps({"schema_version": "1.0", "pages": page_provenance,
+                                                       "blocks": blocks}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     return {
         "pages_extracted": len(page_markdowns),
@@ -164,10 +185,14 @@ def download_results(result_payload: dict, outdir: Path) -> dict:
         "failed_image_count": len(failed_images),
         "failed_images": failed_images,
         "jsonl_url_found": bool(jsonl_url),
+        "page_mapping": page_provenance,
+        "normalized_blocks_count": len(normalized_blocks),
+        "cross_page_table_candidates": len(table_candidates),
     }
 
 
-def poll_job(token: str, job_id: str, outdir: Path, poll_sec: int = 5, max_wait_sec: int = 900) -> dict:
+def poll_job(token: str, job_id: str, outdir: Path, poll_sec: int = 5, max_wait_sec: int = 900,
+             *, start_page: int = 1, page_map=None, part_id: str = "part-1") -> dict:
     t0 = time.time()
     url = f"{API_URL}/{job_id}"
     consecutive_errors = 0
@@ -212,7 +237,7 @@ def poll_job(token: str, job_id: str, outdir: Path, poll_sec: int = 5, max_wait_
         print(f"[poll {elapsed}s] job={job_id} state={state} progress={progress}", flush=True)
 
         if state in ("done", "completed", "success", "finished"):
-            dl_info = download_results(payload, outdir)
+            dl_info = download_results(payload, outdir, start_page=start_page, page_map=page_map, part_id=part_id)
             meta = {
                 "provider": "PaddleOCR-VL",
                 "job_id": job_id,
@@ -231,7 +256,9 @@ def poll_job(token: str, job_id: str, outdir: Path, poll_sec: int = 5, max_wait_
         time.sleep(poll_sec)
 
 
-def cmd_parse(token: str, file_path: Path, outdir: Path, model: str, page_ranges: str | None) -> int:
+def cmd_parse(token: str, file_path: Path, outdir: Path, model: str, page_ranges: str | None,
+              *, start_page: int = 1, page_map=None, part_id: str = "part-1") -> int:
+    resolve_page_map(0, start_page=start_page, part_id=part_id)
     if not file_path.is_file():
         sys.exit(f"[ERROR] Input file not found: {file_path}")
     size_mb = file_path.stat().st_size / 1024 / 1024
@@ -248,6 +275,19 @@ def cmd_parse(token: str, file_path: Path, outdir: Path, model: str, page_ranges
     }
     if page_ranges:
         opt["pageRanges"] = page_ranges
+        if page_map is None:
+            # Selection indices refer to the uploaded part; offset into the source.
+            selected = []
+            for token_range in page_ranges.split(","):
+                bounds = token_range.strip().split("-")
+                if len(bounds) not in (1, 2) or not all(v.isdigit() and int(v) > 0 for v in bounds):
+                    raise ValueError("page-ranges must contain positive N or N-M ranges")
+                first, last = int(bounds[0]), int(bounds[-1])
+                if last < first:
+                    raise ValueError("Descending page range")
+                selected.extend(range(first, last + 1))
+            page_map = [start_page + n - 1 for n in selected]
+            resolve_page_map(len(page_map), page_map=page_map, part_id=part_id)
 
     data = {
         "model": model,
@@ -265,11 +305,12 @@ def cmd_parse(token: str, file_path: Path, outdir: Path, model: str, page_ranges
         sys.exit(f"[ERROR] No jobId in response: {res}")
 
     (outdir / "job_submit.json").write_text(
-        json.dumps({"job_id": job_id, "model": model, "submitted_at": now_iso(), "upload_sec": round(time.time() - t_sub, 1), "response": res}, ensure_ascii=False, indent=2) + "\n",
+        json.dumps({"job_id": job_id, "model": model, "submitted_at": now_iso(), "upload_sec": round(time.time() - t_sub, 1), "response": res,
+                    "page_mapping_request": {"start_page": start_page, "page_map": page_map, "part_id": part_id}}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     print(f"[submitted] job_id={job_id} model={model} size={size_mb:.2f}MB", flush=True)
-    meta = poll_job(token, job_id, outdir)
+    meta = poll_job(token, job_id, outdir, start_page=start_page, page_map=page_map, part_id=part_id)
     print(json.dumps(meta, ensure_ascii=False, indent=2))
     return 0
 
@@ -290,15 +331,31 @@ def main() -> int:
     p_res = sub.add_parser("resume", help="Resume polling and downloading an existing job")
     p_res.add_argument("job_id", help="Existing jobId")
     p_res.add_argument("--outdir", required=True, help="Output directory")
+    for subparser in (p_parse, p_res):
+        subparser.add_argument("--start-page", type=int, default=None, help="Source PDF page corresponding to uploaded page 1 (default 1)")
+        subparser.add_argument("--page-map", type=Path, help="JSON list of source pages/records, {local: source}, or {pages: [...]} overrides offset")
+        subparser.add_argument("--part-id", default=None, help="Stable multipart identifier (default part-1)")
 
     args = parser.parse_args()
+    if args.cmd != "check" and args.start_page is not None and args.start_page < 1:
+        parser.error("--start-page must be a positive source PDF page")
     token = load_token(args.key_file)
     if args.cmd == "check":
         return cmd_check(token)
     if args.cmd == "parse":
-        return cmd_parse(token, Path(args.file), Path(args.outdir), args.model, args.page_ranges)
+        mapping = json.loads(read_utf8(args.page_map)) if args.page_map else None
+        return cmd_parse(token, Path(args.file), Path(args.outdir), args.model, args.page_ranges,
+                         start_page=args.start_page if args.start_page is not None else 1, page_map=mapping, part_id=args.part_id or "part-1")
     if args.cmd == "resume":
-        meta = poll_job(token, args.job_id, Path(args.outdir))
+        saved = Path(args.outdir) / "job_submit.json"
+        mapping = json.loads(read_utf8(saved)).get("page_mapping_request", {}) if saved.is_file() else {}
+        if args.page_map:
+            mapping["page_map"] = json.loads(read_utf8(args.page_map))
+        if args.start_page is not None:
+            mapping["start_page"] = args.start_page
+        if args.part_id:
+            mapping["part_id"] = args.part_id
+        meta = poll_job(token, args.job_id, Path(args.outdir), **mapping)
         print(json.dumps(meta, ensure_ascii=False, indent=2))
         return 0
     return 1

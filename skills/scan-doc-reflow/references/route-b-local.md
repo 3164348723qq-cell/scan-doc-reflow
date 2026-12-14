@@ -150,18 +150,22 @@ flowchart TD
   - 全部核完点击 **「⚡ 一键批处理并复制指令给 Agent」**，本地服务自动合成红圈标注图与外扩局部高清裁片、输出 `feedback_manifest.json` 并同步真相源；
   - Agent 结合红圈裁片做二次防误读核实后，按精确锚点一次性回填修订。
 
-### 第 6 步：四格式构建、公式与填空横线防线及收工汇报
+### 第 6 步：默认三格式构建（可选 DOCX）、公式与填空横线防线及收工汇报
 
-最终成品纯净输出至 `05_最终交付/`（单文件外层平铺无 `pdf/`、`docx/`、`html/`、`json/` 包装目录，零 `*.html` 泄漏；打印中间层 HTML 固定写入 `01_工程/byproducts/print_stage.html` 且严禁手改；附 `delivery_manifest.json` 与 `SHA256SUMS.txt`）。
+最终成品纯净输出至 `05_最终交付/`（默认 `PDF / JSON / Markdown+image`，按需启用 `--include-docx` / `--formats pdf,docx,json,md` 附 `.docx`；单文件外层平铺无 `pdf/`、`docx/`、`html/`、`json/` 包装目录，零 `*.html` 泄漏；打印中间层 HTML 固定写入 `01_工程/byproducts/print_stage.html` 且严禁手改；附 `delivery_manifest.json` 与 `SHA256SUMS.txt`）。
+
+实际执行 `build_deliverables.py --qa-out .../build_qa.json` → `audit_deliverables.py --html .../print_stage.html --out .../content_audit.json` → `package_delivery.py --project ... --book ... --build-qa ... --audit-json ...` → `validate_project.py --stage delivery`。构建器只写目标交付格式、打印 HTML 和实测报告，打包器写 manifest、SHA 与八份归档；详细命令、`pass` / `warn` / `fail` / `degraded` / `skipped` / `not_run`、UTF-8 BOM／Windows shell 编码见 [build-and-qa.md](build-and-qa.md)。
+
+通用默认 `--profile default` 不套题库规则，题库需显式 `--profile question-bank` 或配置。统一 `--author` / `--subject` / `--version` / `--date` / `--meta-json`；显示日期与 `generated_at` 分开。显式本地单路配置无异源证据时标 `仅本地单路待复核`，B1 也须有绑定当前源文稿、书名、版本的实际证据才获得异源校验／抽检徽章。核对台拒绝无绑定旧样页，原图缓存核对源 PDF 哈希、页码和图片哈希后复用。
 
 #### 必须内置的公式与多端渲染防线
 
 1. **Markdown 公式写法防线（面向 Pandoc + LibreOffice StarMath）**：
    - 禁止跨行单 `$ ... $` 定界符（跨行公式统一写为独立 `$$ ... $$` 块）；
    - **关键防 `¿` 规则**：中文行文中切勿把孤立运算符或缺少左操作数的片段（如 `$=$`、`$+$`、`$= 1$`、`$\rightarrow$`）单独包进 `$...$`，应使用普通文本符号，否则在 LibreOffice StarMath 渲染时极易产生 `¿` 报错；
-   - 支持嵌套大括号的 `\xlongequal{...}` 转为 `\overset{...}{=}`；增广矩阵列分隔符 `:` 在 DOCX 分支转为 `|`，HTML/PDF 分支保留虚线视觉。
+   - 使用 Pandoc 可转换的 TeX；不支持的命令通过转换警告报告，必要时由作者改写为等价表达。构建器不自动替换 `\xlongequal` 或增广矩阵分隔符，避免对普通文档施加专用修补。
 2. **OMML 后处理与排版防线**：
-   - 清理零宽字符，规范集合差符号 `\setminus` 输出，为空矩阵单元补占位，确保 `empty_omml_slots == 0`；
+   - 静态检测 `empty_omml_slots` 与残留公式标记；失败需回改源 Markdown 重建。构建器不盲删零宽字符、改写集合差符号或给矩阵补内容；
    - PDF 端对导语与紧随表格启用防断页（`break-after: avoid`）；允许 DOCX 为阅读与打印舒适度产生合理页数膨胀。
 3. **硬性验收门禁**：
    - **Markdown（唯一真相源）**：`missing_images == 0`，全部采用 `image/文件名` 相对引用，填空横线统一全角 `＿＿＿＿＿＿`，广告/页眉残留命中 `0`；
@@ -170,16 +174,16 @@ flowchart TD
    - **DOCX（4 级自适应质检，零强迫安装办公软件）**：
      - 先执行纯 Python Word XML 静态全检：`literal_dollar == 0`、`literal_frac == 0`、`empty_omml_slots == 0`、`raw_callout_tags == 0`、孤立运算符静态拦截与插图媒体完整；
      - 再按本机已装软件自动探测静默导出 PDF 复测：**Microsoft Word COM → WPS COM（带防弹窗与超时保护）→ LibreOffice Headless**，确认 `inverted_qmark == 0`、`literal_dollar == 0`；
-     - 若本机三者均未安装或接口受限，平滑降级为纯 XML 静态全检并在交付报告与 QA 中如实提示「未执行视觉渲染复测，建议打开快速翻阅」，绝不强迫用户额外下载大型办公软件。
+      - 无已安装渲染器时为 `degraded`；已安装引擎全部失败时为 `fail`，不能用 XML 代替渲染通过；未启用 `--docx-render-qa` 为分项 `not_run`。借用／未知归属的 COM 实例不隐藏或退出；不要求额外安装办公软件，但须披露未完成的验证。
 
 #### 透明收工汇报必报清单（纯本地路线版）
 
 完成交付并写齐 `06_归档QA/` 全部汇总审计文件后，向用户提交精简真实的最终报告（**不汇报云端 OCR 额度**）：
 
-1. **四格式成品与哈希核验**：列出 `05_最终交付/` 路径、文件规模、渲染门禁实测指标及校验徽章（诚实口径：未做独立人工盲评时，绝不宣称具体文字/公式准确率百分比）；
+1. **三格式成品（及可选 DOCX）与哈希核验**：列出 `05_最终交付/` 路径、文件规模、渲染与几何门禁实测指标及校验徽章（诚实口径：未做独立人工盲评时，绝不宣称具体文字/公式准确率百分比）；
 2. **本次实际有效总耗时与分阶段耗时**：严格扣除人工审阅与等待时间，清晰列出初始化、主引擎识别、显存切换、异源校验、样页审阅与全书构建质检各阶段耗时；
 3. **Token 消耗统计（换算「亿」单位）**：基于真实日志汇报本次扫描任务 Agent 侧的输入/输出/缓存读取 Token 消耗及换算后的「亿」计数单位，以及本机 OCR 引擎的推理 Token 汇总（零云端 OCR API 费用）；
-4. **按需询问网页/知识库导出**：收工末尾询问用户是否需要按需在 `07_网页与知识库准备/<book-slug>/` 导出框架无关的通用数据包（详见[web-export-spec.md](./web-export-spec.md)）。
+4. **按需询问 DOCX 与网页/知识库导出**：收工末尾询问用户是否需要补充生成 `.docx` 或在 `07_网页与知识库准备/<book-slug>/` 导出框架无关的通用数据包（详见[web-export-spec.md](./web-export-spec.md)）。
 
 ---
 
@@ -192,5 +196,5 @@ flowchart TD
 - [ ] 样页已先于全量识别与疑点核对交付，并获得用户「通过审批」
 - [ ] `01_工程/02_全书/` 已开启落盘机械拦截与防复读重试；B1 校验仅狙击风险/抽检页
 - [ ] 原件自身疑点已统一登记于 `06_归档QA/source_defects.json`，未混入常规 OCR 修补
-- [ ] `05_最终交付/` 四格式通过 PDF 与 4 级自适应 DOCX 质检门禁，零 `*.html` 泄漏（打印中间层在 `01_工程/byproducts/`），全项目零 `03_云端*`、零 `assets/`、零本机绝对路径硬编码
+- [ ] `05_最终交付/` 默认三格式（或按配置含 `.docx`）通过 PDF/HTML/表格几何质检门禁，零 `*.html` 泄漏（打印中间层在 `01_工程/byproducts/`），全项目零 `03_云端*`、零 `assets/`、零本机绝对路径硬编码
 - [ ] 收工报告完整包含有效总耗时及分阶段耗时、Agent 与本地 OCR Token 消耗（含亿单位），且不含云端额度项

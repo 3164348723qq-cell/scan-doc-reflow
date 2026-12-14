@@ -22,7 +22,9 @@ import json
 import re
 import shutil
 import sys
+import tempfile
 from pathlib import Path
+from urllib.parse import urlsplit
 from xml.etree import ElementTree as ET
 
 from PIL import Image
@@ -31,7 +33,11 @@ SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from _common import now_iso
+from _common import now_iso, read_utf8, sha256_file
+from _markdown import (
+    markdown_images, markdown_spans, mask_code_and_math, math_boundary_warnings,
+    resolve_image_reference, rewrite_images, strip_genuine_html, strip_frontmatter as _strip_frontmatter,
+)
 
 ASCII_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 ASCII_ASSET_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
@@ -66,15 +72,7 @@ def normalize_asset_filename(orig_name: str, used: set[str], seq: int) -> str:
 
 
 def strip_frontmatter(md_text: str) -> str:
-    if not md_text.startswith("---"):
-        return md_text
-    lines = md_text.splitlines(keepends=True)
-    if not lines or lines[0].strip() != "---":
-        return md_text
-    for idx in range(1, len(lines)):
-        if lines[idx].strip() in ("---", "..."):
-            return "".join(lines[idx + 1 :])
-    return md_text
+    return _strip_frontmatter(md_text)
 
 
 def inspect_asset(asset_path: Path) -> tuple[int | None, int | None, list[str]]:
@@ -83,7 +81,7 @@ def inspect_asset(asset_path: Path) -> tuple[int | None, int | None, list[str]]:
     ext = asset_path.suffix.lower()
     if ext == ".svg":
         try:
-            root = ET.fromstring(asset_path.read_text(encoding="utf-8", errors="ignore"))
+            root = ET.fromstring(read_utf8(asset_path))
         except Exception as exc:
             return None, None, [f"svg_parse_error: {exc}"]
 
@@ -132,54 +130,18 @@ def inspect_asset(asset_path: Path) -> tuple[int | None, int | None, list[str]]:
 
 
 def normalize_markdown_for_web(md_body: str) -> tuple[str, list[dict]]:
-    """Ensure machine-readable <!-- page:N --> anchors and tighten inline $...$ edge spaces."""
-    out_lines: list[str] = []
-    katex_warnings: list[dict] = []
-    in_fence = False
-    prev_line = ""
-
-    for idx, ln in enumerate(md_body.splitlines(), 1):
-        if re.match(r"^\s*(`{3,}|~{3,})", ln):
-            in_fence = not in_fence
-            out_lines.append(ln)
-            prev_line = ln
-            continue
-        if in_fence:
-            out_lines.append(ln)
-            prev_line = ln
-            continue
-
-        # Inject machine-readable <!-- page:N --> above 〔原书/原笔记 p.N〕 if not already present
-        m_pm = re.match(r"^\s*〔(?:原笔记|原书)\s*p\.(\d+)〕\s*$", ln)
-        if m_pm:
-            anchor = f"<!-- page:{m_pm.group(1)} -->"
-            if anchor not in prev_line:
-                out_lines.append(anchor)
-
-        # Tighten trivial `$ x + 1 $` -> `$x + 1$` outside inline code
-        parts = re.split(r"(`+[^`\n]*?`+)", ln)
-        for pi in range(0, len(parts), 2):
-            seg = parts[pi]
-            seg_no_bq = re.sub(r"^(?:\s*>\s*)+", "", seg).strip()
-            if "$$" in seg_no_bq and seg_no_bq != "$$":
-                katex_warnings.append({"line": idx, "issue": "display_math_not_standalone_line", "excerpt": seg_no_bq[:80]})
-            # Normalize single-dollar inline edge spaces safely (skip $$)
-            seg = re.sub(
-                r"(?<!\$)\$(?!\$)[ \t]+([^$\n]+?)[ \t]*(?<!\\)\$(?!\$)",
-                lambda m: f"${m.group(1).strip()}$",
-                seg,
-            )
-            seg = re.sub(
-                r"(?<!\$)\$(?!\$)([^$\n]+?)[ \t]+(?<!\\)\$(?!\$)",
-                lambda m: f"${m.group(1).strip()}$",
-                seg,
-            )
-            parts[pi] = seg
-        fixed = "".join(parts)
-        out_lines.append(fixed)
-        prev_line = fixed
-
-    return "\n".join(out_lines).strip() + "\n", katex_warnings
+    """Add page anchors in prose. Report math issues without rewriting math/code."""
+    out = []
+    previous = ""
+    for line, visible in zip(md_body.splitlines(keepends=True), mask_code_and_math(md_body).splitlines(keepends=True)):
+        marker = re.fullmatch(r"[ \t]*〔(?:原笔记|原书)\s*p\.(\d+)〕\s*", visible)
+        if marker:
+            anchor = f"<!-- page:{marker.group(1)} -->"
+            if anchor not in previous:
+                out.append(anchor + ("\r\n" if line.endswith("\r\n") else "\n"))
+        out.append(line)
+        previous = line
+    return "".join(out), math_boundary_warnings(md_body)
 
 
 def strip_to_plain_text(md_text: str) -> str:
@@ -191,7 +153,7 @@ def strip_to_plain_text(md_text: str) -> str:
     txt = re.sub(r"^\s*>\s*\[![A-Za-z]+\]\s*", "", txt, flags=re.M)
     txt = re.sub(r"^\s*#{1,6}\s+", "", txt, flags=re.M)
     txt = re.sub(r"^\s*>\s?", "", txt, flags=re.M)
-    txt = re.sub(r"<[^>]+>", " ", txt)
+    txt = strip_genuine_html(txt)
     txt = re.sub(r"[\*`~|]", " ", txt)
     txt = re.sub(r"\$\$?", " ", txt)
     txt = re.sub(r"\s+", " ", txt)
@@ -236,21 +198,14 @@ def slice_chapters(md_body: str) -> list[dict]:
     chapters: list[dict] = []
     cur_title: str | None = None
     cur_lines: list[str] = []
-    in_fence = False
-
-    for ln in md_body.splitlines():
-        if re.match(r"^\s*(`{3,}|~{3,})", ln):
-            in_fence = not in_fence
-            cur_lines.append(ln)
+    for ln, visible in zip(md_body.splitlines(), mask_code_and_math(md_body).splitlines()):
+        m_h1 = re.match(r"^#\s+(.+)$", ln.strip()) if re.match(r"^\s*#\s+", visible) else None
+        if m_h1:
+            if cur_lines and any(x.strip() for x in cur_lines):
+                chapters.append({"title": cur_title or "前言", "content": "\n".join(cur_lines).strip() + "\n"})
+            cur_title = m_h1.group(1).strip()
+            cur_lines = [ln]
             continue
-        if not in_fence:
-            m_h1 = re.match(r"^#\s+(.+)$", ln.strip())
-            if m_h1:
-                if cur_lines and any(x.strip() for x in cur_lines):
-                    chapters.append({"title": cur_title or "前言", "content": "\n".join(cur_lines).strip() + "\n"})
-                cur_title = m_h1.group(1).strip()
-                cur_lines = [ln]
-                continue
         cur_lines.append(ln)
 
     if cur_lines and any(x.strip() for x in cur_lines):
@@ -264,8 +219,13 @@ def build_toc_and_sections(chapters: list[dict]) -> tuple[list[dict], list[dict]
     sections: list[dict] = []
     used_ids: set[str] = set()
 
-    def unique_id(prefix: str, title: str) -> str:
-        base = f"{prefix}-{slugify_ascii(title, 'sec')}"
+    def unique_id(prefix: str, title: str, sec_idx: int = 0) -> str:
+        slug = slugify_ascii(title, "sec")
+        if slug.startswith("sec-") and sec_idx > 0:
+            short_hash = hashlib.sha256(title.encode("utf-8")).hexdigest()[:6]
+            base = f"{prefix}-s{sec_idx:02d}-{short_hash}"
+        else:
+            base = f"{prefix}-{slug}"
         cid = base
         k = 2
         while cid in used_ids:
@@ -287,17 +247,19 @@ def build_toc_and_sections(chapters: list[dict]) -> tuple[list[dict], list[dict]
         }
         toc_tree.append(ch_node)
 
-        # Split chapter into H2/H3 sections for TOC children and optional search_index.json
+        # Split chapter into nested H2/H3 tree nodes and flat searchable sections
         cur_sec_title = ch["title"]
         cur_sec_id = ch_id
         cur_sec_lines: list[str] = []
-        in_fence = False
+        current_h2: dict | None = None
+        sub_seq = 0
 
         def flush_sec():
             body = "\n".join(cur_sec_lines).strip()
             if not body:
                 return
             plain = strip_to_plain_text(body)
+            has_math = any(kind in {"math_inline", "math_display"} for kind, _, _ in markdown_spans(body))
             sections.append({
                 "id": cur_sec_id,
                 "chapter_id": ch_id,
@@ -305,31 +267,82 @@ def build_toc_and_sections(chapters: list[dict]) -> tuple[list[dict], list[dict]
                 "file": ch_file,
                 "page_range": extract_page_range(body) or ch["page_range"],
                 "plain_text": plain,
-                "has_math": bool(re.search(r"\$[^$\n]+\$|\$\$", body)),
+                "has_math": has_math,
             })
 
-        for ln in ch["content"].splitlines():
-            if re.match(r"^\s*(`{3,}|~{3,})", ln):
-                in_fence = not in_fence
-                cur_sec_lines.append(ln)
-                continue
-            if not in_fence:
-                hm = re.match(r"^(#{2,3})\s+(.+)$", ln.strip())
-                if hm:
-                    flush_sec()
-                    lvl = len(hm.group(1))
-                    stitle = hm.group(2).strip()
-                    sid = unique_id(f"ch{ch['order']:02d}", stitle)
-                    node = {"id": sid, "level": lvl, "title": stitle, "file": ch_file}
+        for ln, visible in zip(ch["content"].splitlines(), mask_code_and_math(ch["content"]).splitlines()):
+            hm = re.match(r"^(#{2,3})\s+(.+)$", ln.strip()) if re.match(r"^\s*#{2,3}\s+", visible) else None
+            if hm:
+                flush_sec()
+                sub_seq += 1
+                lvl = len(hm.group(1))
+                stitle = hm.group(2).strip()
+                sid = unique_id(f"ch{ch['order']:02d}", stitle, sub_seq)
+                node = {"id": sid, "level": lvl, "title": stitle, "file": ch_file}
+                if lvl == 2:
                     ch_node["children"].append(node)
-                    cur_sec_title = stitle
-                    cur_sec_id = sid
-                    cur_sec_lines = [ln]
-                    continue
+                    current_h2 = node
+                elif current_h2 is not None:
+                    current_h2.setdefault("children", []).append(node)
+                else:
+                    ch_node["children"].append(node)
+                cur_sec_title = stitle
+                cur_sec_id = sid
+                cur_sec_lines = [ln]
+                continue
             cur_sec_lines.append(ln)
         flush_sec()
 
     return toc_tree, sections
+
+
+def validate_export_paths(out_root: Path, md_src: Path, src_img_dir: Path, project_root: Path | None, slug: str) -> tuple[Path, Path, Path]:
+    """Resolve every managed target before writes, staging, moves or deletion."""
+    out_root, md_src, src_img_dir = out_root.resolve(), md_src.resolve(), src_img_dir.resolve()
+    project_root = project_root.resolve() if project_root else None
+    targets = [out_root, out_root / "chapters", out_root / "image", *[out_root / name for name in ("full.md", "manifest.json", "search_index.json")]]
+    protected = [md_src, md_src.parent, src_img_dir]
+    intended = project_root / "07_网页与知识库准备" / slug if project_root else None
+    for target in targets:
+        resolved = target.resolve()
+        if target != resolved:
+            raise ValueError(f"Unsafe web output alias/symlink: {target} -> {resolved}")
+        for source in protected:
+            if resolved == source or resolved.is_relative_to(source) or source.is_relative_to(resolved):
+                raise ValueError(f"Unsafe web output path overlap: {resolved} overlaps input {source}")
+        if project_root and (resolved.is_relative_to(project_root) or project_root.is_relative_to(resolved)) and out_root != intended:
+            raise ValueError(f"Unsafe web output path overlap with project: {resolved}; use {intended} or a separate directory")
+    if out_root.exists() and not out_root.is_dir():
+        raise ValueError(f"Web output must be a directory: {out_root}")
+    return out_root, targets[1], targets[2]
+
+
+def publish_web_bundle(stage: Path, out_root: Path) -> None:
+    """Publish managed entries after a complete build, rolling back move failures.
+
+    Existing unrelated files remain in place. The caller rechecks path safety
+    immediately before this function; backups stay in the checked staging area.
+    """
+    managed = ("chapters", "image", "full.md", "manifest.json", "search_index.json")
+    backup = stage / "previous"
+    backup.mkdir()
+    out_root.mkdir(parents=True, exist_ok=True)
+    saved, installed = [], []
+    try:
+        for name in managed:
+            target = out_root / name
+            if target.exists() or target.is_symlink():
+                target.replace(backup / name)
+                saved.append(name)
+            if (stage / name).exists():
+                (stage / name).replace(target)
+                installed.append(name)
+    except Exception:
+        for name in reversed(installed):
+            (out_root / name).replace(stage / name)
+        for name in reversed(saved):
+            (backup / name).replace(out_root / name)
+        raise
 
 
 def main() -> int:
@@ -355,11 +368,10 @@ def main() -> int:
     if project_root:
         pm_path = project_root / "01_工程" / "00_共享" / "project_manifest.json"
         if pm_path.is_file():
-            pm = json.loads(pm_path.read_text(encoding="utf-8"))
+            pm = json.loads(read_utf8(pm_path))
             book_title = pm.get("book", {}).get("basename")
             source_type = pm.get("book", {}).get("source_type")
             page_count = pm.get("book", {}).get("page_count")
-            verified_badge = pm.get("route", {}).get("delivery_cross_verify_badge")
 
     if args.md:
         md_src = Path(args.md).resolve()
@@ -373,7 +385,16 @@ def main() -> int:
     if not md_src.is_file():
         sys.exit(f"[ERROR] Source Markdown not found: {md_src}")
 
-    src_img_dir = md_src.parent / "image"
+    # A route manifest describes planned engines, not completed verification.
+    verified_badge = "待核验"
+    companion = md_src.parent.parent / f"{book_title}.json"
+    if companion.is_file():
+        delivered = json.loads(read_utf8(companion))
+        if (delivered.get("book_title") == book_title and
+                delivered.get("build_binding", {}).get("markdown_sha256") == sha256_file(md_src)):
+            verified_badge = delivered.get("meta", {}).get("badge") or "待核验"
+
+    src_img_dir = (md_src.parent / "image").resolve()
     slug = (args.slug or "").strip().lower()
     if slug:
         if not ASCII_SLUG_RE.match(slug):
@@ -386,43 +407,53 @@ def main() -> int:
     elif project_root:
         out_root = project_root / "07_网页与知识库准备" / slug
     else:
-        out_root = md_src.parent / f"web-ready-{slug}"
+        out_root = md_src.parent.parent / f"web-ready-{slug}"
 
-    chapters_dir = out_root / "chapters"
-    out_img_dir = out_root / "image"
-    if chapters_dir.is_dir():
-        shutil.rmtree(chapters_dir)
-    if out_img_dir.is_dir():
-        shutil.rmtree(out_img_dir)
-    chapters_dir.mkdir(parents=True, exist_ok=True)
-    out_img_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        out_root, _, _ = validate_export_paths(out_root, md_src, src_img_dir, project_root, slug)
+    except ValueError as exc:
+        sys.exit(f"[ERROR] {exc}")
 
-    raw_md = md_src.read_text(encoding="utf-8")
+    raw_md = read_utf8(md_src)
     md_body, katex_warnings = normalize_markdown_for_web(strip_frontmatter(raw_md))
 
-    # Copy & ASCII-normalize all referenced images, rewriting paths in md_body
+    # Track caption & original page per image reference
+    ref_info: dict[str, dict] = {}
+    try:
+        references = markdown_images(md_body)
+        source_files = {}
+        pages = list(re.finditer(r"<!--\s*page:(\d+)\s*-->|(?:原笔记|原书)\s*p\.(\d+)", mask_code_and_math(md_body)))
+        page_index, current_page = 0, None
+        for ref in references:
+            source_files[ref.target] = resolve_image_reference(md_src, ref.target, src_img_dir)
+            while page_index < len(pages) and pages[page_index].start() < ref.start:
+                current_page = int(pages[page_index].group(1) or pages[page_index].group(2))
+                page_index += 1
+            ref_info.setdefault(ref.target, {"caption": ref.alt, "orig_page": current_page})
+    except ValueError as exc:
+        sys.exit(f"[ERROR] {exc}")
+
+    out_root.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{slug}-staging-", dir=out_root.parent) as tmp:
+        summary = write_web_bundle(Path(tmp), md_body, references, ref_info, source_files, slug, book_title, source_type, page_count, verified_badge, katex_warnings, args)
+        validate_export_paths(out_root, md_src, src_img_dir, project_root, slug)
+        publish_web_bundle(Path(tmp), out_root)
+    summary["outdir"] = str(out_root)
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
+def write_web_bundle(out_root, md_body, references, ref_info, source_files, slug, book_title, source_type, page_count, verified_badge, katex_warnings, args):
+    chapters_dir, out_img_dir = out_root / "chapters", out_root / "image"
+    chapters_dir.mkdir()
+    out_img_dir.mkdir()
     used_names: set[str] = set()
     rename_map: dict[str, str] = {}
     assets_meta: list[dict] = []
     svg_dark_warnings: list[dict] = []
-    current_page: int | None = None
-
-    # Track caption & original page per image reference
-    ref_info: dict[str, dict] = {}
-    for ln in md_body.splitlines():
-        pm = re.search(r"<!--\s*page:(\d+)\s*-->|(?:原笔记|原书)\s*p\.(\d+)", ln)
-        if pm:
-            current_page = int(pm.group(1) or pm.group(2))
-        for fm in re.finditer(r"!\[([^\]]*)\]\(image/([^)]+)\)", ln):
-            cap, fname = fm.group(1).strip(), fm.group(2).strip()
-            if fname not in ref_info:
-                ref_info[fname] = {"caption": cap, "orig_page": current_page}
-
     for seq, (orig_fname, info) in enumerate(ref_info.items(), 1):
-        src_file = src_img_dir / orig_fname
-        if not src_file.is_file():
-            continue
-        new_name = normalize_asset_filename(orig_fname, used_names, seq)
+        src_file = source_files[orig_fname]
+        new_name = normalize_asset_filename(src_file.name, used_names, seq)
         rename_map[orig_fname] = new_name
         dst_file = out_img_dir / new_name
         shutil.copy2(src_file, dst_file)
@@ -439,9 +470,7 @@ def main() -> int:
             "warnings": warns,
         })
 
-    for old_name, new_name in rename_map.items():
-        if old_name != new_name:
-            md_body = md_body.replace(f"(image/{old_name})", f"(image/{new_name})")
+    md_body = rewrite_images(md_body, references, lambda ref: f"image/{rename_map[ref.target]}" + (f"#{urlsplit(ref.target).fragment}" if urlsplit(ref.target).fragment else ""))
 
     # Remove empty image/ dir if document had no figures
     if not assets_meta:
@@ -487,7 +516,7 @@ def main() -> int:
             "next": next_file,
         })
         # Adjust image links from image/... -> ../image/... for chapter files inside chapters/
-        ch_body = re.sub(r"(!\[[^\]]*\]\()image/", r"\1../image/", ch["content"])
+        ch_body = rewrite_images(ch["content"], markdown_images(ch["content"]), lambda ref: "../" + ref.target)
         (out_root / ch["file"]).write_text(ch_fm + ch_body, encoding="utf-8")
         chapters_meta.append({
             "id": ch["id"],
@@ -546,7 +575,7 @@ def main() -> int:
             encoding="utf-8",
         )
 
-    print(json.dumps({
+    return {
         "status": "ok",
         "slug": slug,
         "outdir": str(out_root),
@@ -555,8 +584,7 @@ def main() -> int:
         "search_index_generated": bool(args.include_search_index),
         "katex_warnings": len(katex_warnings),
         "svg_dark_mode_warnings": len(svg_dark_warnings),
-    }, ensure_ascii=False, indent=2))
-    return 0
+    }
 
 
 if __name__ == "__main__":
