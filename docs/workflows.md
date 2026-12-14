@@ -35,29 +35,29 @@ flowchart TD
     LosslessSplit --> CloudAll["全量云端串行识别（复用样页缓存、断网优先 resume 续拉）→ 归档 03_云端原始产物_from-平台名"]
     CleanPack --> CloudAll
 
-    CloudAll --> MechCheck["4. 全书脚本机械预检（拦截奇数美元符、未闭合公式、复读死循环、页眉广告与缺图）"]
+    CloudAll --> MechCheck["4. 全书机械预检 + 像素级作答横线扫描（拦截奇数美元符、未闭合公式、复读、页眉广告与缺图）"]
     MechCheck --> HardwareCheck{"本机是否具备官方轻量本地 OCR？"}
 
-    HardwareCheck -->|"是（推荐完整模式）"| LocalVerify["本地精准狙击校验（不全量复跑）：仅复核机械报错页 + 公式表格难页 + 定比随机抽检页"]
+    HardwareCheck -->|"是（推荐完整模式）"| LocalVerify["本地精准狙击校验（不全量复跑）：仅复核机械报错页 + 公式/跨页表格难页 + 定比随机抽检页"]
     HardwareCheck -->|"否（低配硬件降级）"| Degrade["跳过本地复识别，标注【未经异源校验】"]
 
-    LocalVerify --> Decide["三层裁决：机械拦截 → 可选评分器预筛 → 多模态 Agent 看原图直修清晰 OCR 误识"]
+    LocalVerify --> Decide["三层裁决 + 导图转图：机械拦截 → 可选评分器预筛 → 多模态直修清错字；render_html_mindmap 生成高清导图"]
     Degrade --> DraftFull
     Decide --> DraftFull["5. 全书重排初稿生成，并汇总原件自身模糊/涂改/笔误至 06_归档QA/source_defects.json"]
 
     DraftFull --> HasDefects{"全书是否存在原件自身疑点？"}
     HasDefects -->|"无原件疑点"| BuildFinal
-    HasDefects -->|"存在原件疑点"| Workbench["一次性生成 04_原书疑点核对（原图 × 全书重排 PDF 双页对照工作台）"]
-    Workbench --> U3{"【用户决策 ③】双击 .bat 集中核对、红圈批注 → 一键批处理复制指令发给 Agent"}
+    HasDefects -->|"存在原件疑点"| Workbench["一次性生成 04_原书疑点核对（book_map 前言/目录映射 × 原图与重排 PDF 双页对照工作台）"]
+    Workbench --> U3{"【用户决策 ③】双击 .bat/.sh 集中核对、红圈批注 → 一键批处理复制指令发给 Agent"}
     U3 --> ApplyFix["Agent 二次核验红圈局部裁片防误读 → 按锚点批量回填修正并同步疑点状态"]
     ApplyFix --> BuildFinal
 
-    BuildFinal["6. build_deliverables --qa-out：默认 PDF/JSON/MD+image（按需可选 DOCX）；打印 HTML 在 byproducts"]
-    BuildFinal --> QA["PDF/HTML/表格几何/填空横线硬门禁（启用 DOCX 时追加 XML 全检 + Office 静默渲染）"]
-    QA -->|"发现渲染或公式异常"| FixQA["单向回改 Markdown 或 --print-css / --theme-css，严禁手改 print_stage.html"]
+    BuildFinal["6. build_deliverables --qa-out：默认 PDF/JSON/MD+image（可选 DOCX / 16k / 哨兵书签）；打印 HTML 在 byproducts"]
+    BuildFinal --> QA["PDF/HTML/表格几何/写字横线硬门禁（启用 DOCX 时追加 XML 全检 + Office 静默渲染）"]
+    QA -->|"发现渲染或几何异常"| FixQA["单向回改 Markdown 或 --print-css / --theme-css，严禁手改 print_stage.html"]
     FixQA --> BuildFinal
-    QA -->|"实测检查完成"| Package["audit_deliverables → package_delivery：QA 归档 + manifest + 完整 SHA256SUMS；validate_project --stage delivery"]
-    Package -->|"检查状态与证据"| Report(["完成交付：如实报告 pass/warn/degraded/not_run + 耗时 + 已测额度/Token；询问可选 DOCX 与 07 网页包"])
+    QA -->|"实测检查完成"| Package["audit_deliverables --html → package_delivery：QA 归档 + manifest + 完整 SHA256SUMS；validate_project --stage delivery"]
+    Package -->|"检查状态与证据"| Report(["完成交付：如实报告 pass/warn/degraded/skipped + 耗时 + 已测额度/Token；询问可选 DOCX 与 07 网页包"])
 
     style U1 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
     style U2 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
@@ -88,14 +88,14 @@ flowchart TD
     U2 -->|"需调整版式"| ReviseSample["上一版归档至 改版记录/vN_说明/，按意见调整后重出样页"]
     ReviseSample --> U2
 
-    U2 -->|"通过审批"| PreMask["3. 本地预处理防线：按需做页眉日期格掩膜（防伪表格）与连通域插图预筛（水印压字不硬擦）"]
-    PreMask --> PrimaryRun["启动本地主引擎全量识别（复用样页缓存 + 落盘机械拦截 + repetition_penalty 自动单次重试）"]
+    U2 -->|"通过审批"| PreMask["3. 本地预处理与横线扫描：页眉日期格掩膜 + 连通域插图预筛 + 像素级作答横线扫描"]
+    PreMask --> PrimaryRun["启动本地主引擎全量识别（复用样页缓存 + 全块台账/跨页表候选 + repetition_penalty 自动重试）"]
     PrimaryRun --> Free1["彻底停止主引擎并核验显存完全释放"]
-
     Free1 --> ModeCheck{"本机是否具备第二款不同架构本地 OCR？"}
-    ModeCheck -->|"是（B1 满配双引擎串行）"| RiskFilter["4. 机械预检筛选风险页：拦截报错页 + 公式/表格密集页 + 疑似漏段页 + 定比随机抽检页"]
+
+    ModeCheck -->|"是（B1 满配双引擎串行）"| RiskFilter["4. 机械预检筛选风险页：拦截报错页 + 公式/跨页表格密集页 + 疑似漏段页 + 定比随机抽检页"]
     RiskFilter --> VerifyRun["串行启动高精度第二引擎仅校验筛出页（绝不全量复跑）→ 完成后立刻停止释放显存"]
-    VerifyRun --> Decide["三层裁决：机械淘汰异常 → 可选评分器串行预筛 → 多模态 Agent 看原图直修清晰 OCR 差异"]
+    VerifyRun --> Decide["三层裁决 + 导图转图：机械淘汰异常 → 可选评分器 → 多模态修清错字；render_html_mindmap 生成高清导图"]
 
     ModeCheck -->|"否（B2 单模型轻量化降级）"| MechOnly["4. 全书脚本与结构机械校验（严禁同模型复跑），标注【未经异源校验】"]
     MechOnly --> DraftFull
@@ -103,17 +103,17 @@ flowchart TD
 
     DraftFull --> HasDefects{"全书是否存在原件自身疑点？"}
     HasDefects -->|"无原件疑点"| BuildFinal
-    HasDefects -->|"存在原件疑点"| Workbench["5. 一次性生成 04_原书疑点核对（原图 × 全书重排 PDF 双页对照台，零云端字样）"]
-    Workbench --> U3{"【用户决策 ③】双击 .bat 集中核对、红圈批注 → 一键批处理复制指令发给 Agent"}
+    HasDefects -->|"存在原件疑点"| Workbench["5. 一次性生成 04_原书疑点核对（book_map 映射 × 原图与重排 PDF 双页对照台，零云端字样）"]
+    Workbench --> U3{"【用户决策 ③】双击 .bat/.sh 集中核对、红圈批注 → 一键批处理复制指令发给 Agent"}
     U3 --> ApplyFix["Agent 二次核验红圈局部裁片防误读 → 按锚点批量回填修正并同步疑点状态"]
     ApplyFix --> BuildFinal
 
-    BuildFinal["6. build_deliverables --qa-out：默认 PDF/JSON/MD+image（按需可选 DOCX）；打印 HTML 在 byproducts"]
-    BuildFinal --> QA["PDF/HTML/表格几何/填空横线硬门禁（启用 DOCX 时追加 XML 全检 + Office 静默渲染）"]
-    QA -->|"发现渲染或公式异常"| FixQA["单向回改 Markdown 或 --print-css / --theme-css，严禁手改 print_stage.html"]
+    BuildFinal["6. build_deliverables --qa-out：默认 PDF/JSON/MD+image（可选 DOCX / 16k / 哨兵书签）；打印 HTML 在 byproducts"]
+    BuildFinal --> QA["PDF/HTML/表格几何/写字横线硬门禁（启用 DOCX 时追加 XML 全检 + Office 静默渲染）"]
+    QA -->|"发现渲染或几何异常"| FixQA["单向回改 Markdown 或 --print-css / --theme-css，严禁手改 print_stage.html"]
     FixQA --> BuildFinal
-    QA -->|"实测检查完成"| Package["audit_deliverables → package_delivery：QA 归档 + manifest + 完整 SHA256SUMS；validate_project --stage delivery"]
-    Package -->|"检查状态与证据"| Done(["完成交付：如实报告 pass/warn/degraded/not_run + 已测耗时/Token（无云端额度）；询问可选 DOCX 与 07 网页包"])
+    QA -->|"实测检查完成"| Package["audit_deliverables --html → package_delivery：QA 归档 + manifest + 完整 SHA256SUMS；validate_project --stage delivery"]
+    Package -->|"检查状态与证据"| Done(["完成交付：如实报告 pass/warn/degraded/skipped + 已测耗时/Token（无云端额度）；询问可选 DOCX 与 07 网页包"])
 
     style U1 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
     style U2 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412

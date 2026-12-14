@@ -23,7 +23,7 @@ flowchart LR
     A --> Sample["③ 极速出样页定版型"]
     B --> Sample
     Sample -->|"审批通过"| Full["④ 全量识别 + 精准校验"]
-    Full --> Check["⑤ 双页核对台清疑点（按需）"]
+    Full --> Check["⑤ 导图重绘 + 双页核对台清疑点（按需）"]
     Check --> Out(["⑥ 交付纯净三格式成品（按需可选 DOCX / 07 网页包）与耗时/Token 报告"])
 
     style Lock fill:#fff7ed,stroke:#ea580c,color:#9a3412

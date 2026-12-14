@@ -1,6 +1,6 @@
 # 纯本地 OCR 扫描重排指南
 
-> **适用对象**：希望**不依赖任何云端 OCR 平台**，将扫描版教材、讲义、论文 PDF 或成组学习笔记图片，在本机完成识别、校对与高质量四格式重排（阅读打印 PDF、原生公式可编辑 Word、结构化 JSON、Markdown 工程源；交付后可按需导出通用知识库/网页数据包）的普通用户与执行 Agent。  
+> **适用对象**：希望**不依赖任何云端 OCR 平台**，将扫描版教材、讲义、论文 PDF 或成组学习笔记图片，在本机完成识别、校对与高质量重排（默认输出阅读打印 PDF、结构化 JSON 与 Markdown 工程源；按需可选 `.docx` 与通用知识库/网页数据包）的普通用户与执行 Agent。
 > 项目目录结构请同步参照[folder-spec.md](./folder-spec.md)。
 
 ---
@@ -57,20 +57,20 @@ flowchart TD
     SpotText -->|"准确"| U1
     TextLayer -->|"否 / 图片输入"| U1
 
-    U1{"【用户决策 ①】确认页序、book_map 与样页数（默认报 总页数 × 10%，支持自定义）"}
-    U1 -->|"确认样页范围"| SampleOCR["2. 极速样页小闭环：仅对所选样页运行本地 OCR，几分钟内生成 02_样页审阅 四格式成品"]
+    U1{"【用户决策 ①】确认页序、book_map（含前言/目录映射）与样页数（默认报 总页数 × 10%）"}
+    U1 -->|"确认样页范围"| SampleOCR["2. 极速样页小闭环：仅对所选样页运行本地 OCR，生成 02_样页审阅 默认三格式成品（可选 DOCX）"]
     SampleOCR --> U2{"【用户决策 ②】审阅样页：定版型 + 提前交代避坑注意事项 + 敲定 B1/B2 主副策略"}
     U2 -->|"需调整版式"| ReviseSample["上一版归档至 改版记录/vN_说明/，调整后重出样页"]
     ReviseSample --> U2
 
-    U2 -->|"通过审批"| PreMask["3. 预处理防线：按需做页眉日期格掩膜（防伪表格）与连通域插图预筛"]
-    PreMask --> PrimaryRun["启动本地主引擎全量识别（复用样页缓存 + 落盘前机械拦截 + repetition_penalty 自动单次重试）"]
+    U2 -->|"通过审批"| PreMask["3. 预处理与横线扫描：页眉日期格掩膜 + 连通域插图预筛 + 像素级作答横线扫描"]
+    PreMask --> PrimaryRun["启动本地主引擎全量识别（复用样页缓存 + 全块台账/跨页表候选 + repetition_penalty 自动重试）"]
     PrimaryRun --> Free1["停止主引擎并核验显存完全释放"]
     Free1 --> ModeCheck{"是否启用 B1 双引擎异源校验？"}
 
-    ModeCheck -->|"是（B1 满配）"| RiskFilter["机械预检筛选风险页：拦截报错页 + 公式/表格密集页 + 疑似漏段页 + 定比随机抽检页"]
+    ModeCheck -->|"是（B1 满配）"| RiskFilter["机械预检筛选风险页：拦截报错页 + 公式/跨页表格密集页 + 疑似漏段页 + 定比随机抽检页"]
     RiskFilter --> VerifyRun["串行启动高精度第二引擎仅校验筛出页面（不全量复跑）→ 完成后停止释放显存"]
-    VerifyRun --> Decide["4. 三层裁决：机械淘汰异常 → 可选评分器预筛 → 多模态 Agent 看原图直修清晰 OCR 差异"]
+    VerifyRun --> Decide["4. 三层裁决 + 导图转图：机械拦截 → 可选评分器 → 多模态修清错字；render_html_mindmap 生成高清导图"]
 
     ModeCheck -->|"否（B2 单模型降级）"| MechOnly["全书脚本与结构机械校验，标注【未经异源校验】"]
     MechOnly --> DraftFull
@@ -78,16 +78,17 @@ flowchart TD
 
     DraftFull --> HasDefects{"全书是否存在原件自身疑点？"}
     HasDefects -->|"无原件疑点"| BuildFinal
-    HasDefects -->|"存在原件疑点"| Workbench["5. 一次性生成 04_原书疑点核对（原图 × 全书重排 PDF 双页对照工作台）"]
-    Workbench --> U3{"【用户决策 ③】双击 .bat 集中核对、红圈批注 → 一键批处理复制指令发给 Agent"}
+    HasDefects -->|"存在原件疑点"| Workbench["5. 一次性生成 04_原书疑点核对（book_map 前言/目录映射 × 原图与重排 PDF 双页对照台）"]
+    Workbench --> U3{"【用户决策 ③】双击 .bat/.sh 集中核对、红圈批注 → 一键批处理复制指令发给 Agent"}
     U3 --> ApplyFix["Agent 二次核验红圈裁片防误读 → 按精确锚点批量回填修正并同步疑点状态"]
     ApplyFix --> BuildFinal
 
-    BuildFinal["6. 生成 05_最终交付 纯净四格式（PDF / 原生 OMML DOCX / JSON / MD+image；打印 HTML 退回 byproducts）与 SHA256SUMS"]
-    BuildFinal --> RenderQA["4 级自适应门禁：PDF/MD/填空横线/Callout 核验 + Word XML 静态全检 + 自动探测 Word / WPS / LibreOffice 静默渲染"]
-    RenderQA -->|"发现渲染或公式异常"| FixFormula["单向回改 Markdown 或 --print-css，严禁手改 print_stage.html"]
+    BuildFinal["6. build_deliverables --qa-out：默认 PDF/JSON/MD+image（可选 DOCX / 16k / 哨兵书签）；打印 HTML 在 byproducts"]
+    BuildFinal --> RenderQA["PDF/HTML/表格几何/写字横线硬门禁（启用 DOCX 时追加 XML 全检 + Office 静默渲染）"]
+    RenderQA -->|"发现渲染或几何异常"| FixFormula["单向回改 Markdown 或 --print-css / --theme-css，严禁手改 print_stage.html"]
     FixFormula --> BuildFinal
-    RenderQA -->|"全部通过"| Done(["完成交付：回报四格式成品 + 有效耗时 + Agent 与本地 Token（亿，无云端额度），并询问是否按需导出 07_网页与知识库准备"])
+    RenderQA -->|"实测检查完成"| Package["audit_deliverables --html → package_delivery：QA 归档 + manifest + 全量 SHA256SUMS；validate_project --stage delivery"]
+    Package -->|"核验通过"| Done(["完成交付：如实回报 pass/warn/degraded/skipped + 耗时 + 本地 Token；询问可选 DOCX 与 07 网页包"])
 
     style U1 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
     style U2 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
@@ -95,6 +96,7 @@ flowchart TD
     style MechOnly fill:#fef2f2,stroke:#dc2626,stroke-width:1.5px,color:#991b1b
     style BuildFinal fill:#f0fdf4,stroke:#16a34a,stroke-width:2px,color:#166534
     style RenderQA fill:#f0fdf4,stroke:#16a34a,stroke-width:2px,color:#166534
+    style Package fill:#f0fdf4,stroke:#16a34a,stroke-width:2px,color:#166534
     style Done fill:#dcfce7,stroke:#15803d,color:#14532d
 ```
 
@@ -112,7 +114,7 @@ flowchart TD
 
 ### 第 2 步：极速先出样页定版型（在全量识别与疑点核对之前）
 
-- **绝不先跑全量**：只针对刚敲定的样页运行本地 OCR，几分钟内即交付 `02_样页审阅/` 四格式成品与预览图（打印中间 HTML 落盘至 `01_工程/byproducts/sample_print_stage.html`，此阶段**不建立**全书疑点核对台）。
+- **绝不先跑全量**：只针对刚敲定的样页运行本地 OCR，几分钟内即交付 `02_样页审阅/` 默认三格式成品（可选 `.docx`）与预览图（打印中间 HTML 落盘至 `01_工程/byproducts/sample_print_stage.html`，此阶段**不建立**全书疑点核对台）。
 - **样页三大价值**：① 确认字号、行距、公式、表格与插图风格；② 让用户提前指出整本书的避坑与注意事项（如页眉格干扰、专业符号习惯、模糊题处理口径）；③ 顺带对比两款本地引擎在本书上的表现，决定全量采用「速度型主跑 + 高精度精准校验」还是「高精度主跑 + 速度型补漏」。
 - **审批门控**：样页如需修改，将上一版快照归档至 `02_样页审阅/改版记录/vN_说明/`；**未经用户明确通过审批，不得启动全量识别**。
 

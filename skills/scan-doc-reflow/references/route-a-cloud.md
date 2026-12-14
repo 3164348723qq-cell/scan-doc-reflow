@@ -112,7 +112,7 @@ def load_secret(env_name: str, env_file_name: str, default_file: Path) -> str:
 
 ## 5. 标准端到端工作流程（黄金时序）
 
-无论云端 A 路线还是纯本地 B 路线，均严格遵守 **「先体检报价定样页 → 极速出样页定版型与排雷 → 审批后跑全量与精准校验 → 全书初稿后一次集中核对疑点 → 四格式交付、透明汇报与按需网页包询问」** 的不可颠倒顺序。
+无论云端 A 路线还是纯本地 B 路线，均严格遵守 **「先体检报价定样页 → 极速出样页定版型与排雷 → 审批后跑全量与精准校验 → 全书初稿后一次集中核对疑点 → 默认三格式交付（可选 DOCX）、透明汇报与按需网页包询问」** 的不可颠倒顺序。
 
 ### 5.1 云端路线 A 详尽执行流程图
 
@@ -128,8 +128,8 @@ flowchart TD
     VisualSpot -->|"漏字/公式错位，弃用文字层"| U1
     TextCheck -->|"否 / 图片输入"| U1
 
-    U1{"【用户决策 ①】确认页序、book_map 与样页数（默认报 总页数 × 10%，支持自定义）"}
-    U1 -->|"确认样页范围"| SampleRun["2. 极速样页小闭环：仅切所选样页上传云端识别 + 针对性校对，生成 02_样页审阅 四格式成品"]
+    U1{"【用户决策 ①】确认页序、book_map（含前言/目录映射）与样页数（默认报 总页数 × 10%）"}
+    U1 -->|"确认样页范围"| SampleRun["2. 极速样页小闭环：仅切所选样页上传云端识别 + 针对性校对，生成 02_样页审阅 默认三格式成品（可选 DOCX）"]
     SampleRun --> U2{"【用户决策 ②】审阅样页：定版型风格 + 提前交代避坑与注意事项"}
     U2 -->|"需调整版式"| ReviseSample["旧样页归档至 改版记录/vN_说明/，按意见调整后重出样页"]
     ReviseSample --> U2
@@ -138,31 +138,32 @@ flowchart TD
     QualitySplit -->|"常规 / 高清扫描（默认）"| LosslessSplit["无损按平台大小与页数上限拆片上传"]
     QualitySplit -->|"重度脏扫描（歪斜/黑边/极暗）"| CleanPack["纠偏去黑边增强后控体积直接打包分片（水印压字不硬擦）"]
 
-    LosslessSplit --> CloudAll["全量云端串行识别（复用样页缓存、断网优先 resume 续拉）→ 归档 03_云端原始产物_from-平台名"]
+    LosslessSplit --> CloudAll["全量云端串行识别（复用样页缓存、断网优先 resume）→ 归档 03_云端原始产物（含全块台账与跨页表候选）"]
     CleanPack --> CloudAll
 
-    CloudAll --> MechCheck["4. 全书脚本机械预检（拦截奇数美元符、未闭合公式、复读死循环、页眉广告与缺图）"]
+    CloudAll --> MechCheck["4. 全书机械预检 + 像素级作答横线扫描（拦截奇数美元符、未闭合公式、复读、页眉广告与缺图）"]
     MechCheck --> HardwareCheck{"本机是否具备官方轻量本地 OCR？"}
 
-    HardwareCheck -->|"是（推荐完整模式）"| LocalVerify["本地精准狙击校验（不全量复跑）：仅复核机械报错页 + 公式表格难页 + 定比随机抽检页"]
+    HardwareCheck -->|"是（推荐完整模式）"| LocalVerify["本地精准狙击校验（不全量复跑）：仅复核机械报错页 + 公式/跨页表格难页 + 定比随机抽检页"]
     HardwareCheck -->|"否（低配硬件降级）"| Degrade["跳过本地复识别，标注【未经异源校验】"]
 
-    LocalVerify --> Decide["三层裁决：机械拦截 → 可选评分器预筛 → 多模态 Agent 看原图直修清晰 OCR 误识"]
+    LocalVerify --> Decide["三层裁决 + 导图转图：机械拦截 → 可选评分器 → 多模态修清错字；render_html_mindmap 生成高清导图"]
     Degrade --> DraftFull
     Decide --> DraftFull["5. 全书重排初稿生成，并汇总原件自身模糊/涂改/笔误至 06_归档QA/source_defects.json"]
 
     DraftFull --> HasDefects{"全书是否存在原件自身疑点？"}
     HasDefects -->|"无原件疑点"| BuildFinal
-    HasDefects -->|"存在原件疑点"| Workbench["一次性生成 04_原书疑点核对（原图 × 全书重排 PDF 双页对照工作台）"]
-    Workbench --> U3{"【用户决策 ③】双击 .bat 集中核对、红圈批注 → 一键批处理复制指令发给 Agent"}
+    HasDefects -->|"存在原件疑点"| Workbench["一次性生成 04_原书疑点核对（book_map 前言/目录页码映射 × 原图与重排 PDF 双页对照）"]
+    Workbench --> U3{"【用户决策 ③】双击 .bat/.sh 集中核对、红圈批注 → 一键批处理复制指令发给 Agent"}
     U3 --> ApplyFix["Agent 二次核验红圈局部裁片防误读 → 按锚点批量回填修正并同步疑点状态"]
     ApplyFix --> BuildFinal
 
-    BuildFinal["6. 生成 05_最终交付 纯净四格式（PDF / 原生 OMML DOCX / JSON / MD+image；打印 HTML 退回 byproducts）与 SHA256SUMS"]
-    BuildFinal --> QA["4 级自适应门禁：PDF/MD/填空横线/Callout 核验 + Word XML 静态全检 + 自动探测 Word / WPS / LibreOffice 静默渲染"]
-    QA -->|"发现渲染或公式异常"| FixQA["单向回改 Markdown 或 --print-css，严禁手改 print_stage.html"]
+    BuildFinal["6. build_deliverables --qa-out：默认 PDF/JSON/MD+image（可选 DOCX / 16k / 哨兵书签）；打印 HTML 在 byproducts"]
+    BuildFinal --> QA["PDF/HTML/表格几何/写字横线硬门禁（启用 DOCX 时追加 XML 全检 + Office 静默渲染）"]
+    QA -->|"发现渲染或几何异常"| FixQA["单向回改 Markdown 或 --print-css / --theme-css，严禁手改 print_stage.html"]
     FixQA --> BuildFinal
-    QA -->|"全部通过"| Report(["完成交付：回报四格式成品 + 有效耗时 + 云端额度 + Agent Token（亿），并询问是否按需导出 07_网页与知识库准备"])
+    QA -->|"实测检查完成"| Package["audit_deliverables --html → package_delivery：QA 归档 + manifest + 全量 SHA256SUMS；validate_project --stage delivery"]
+    Package -->|"核验通过"| Report(["完成交付：如实回报 pass/warn/degraded/skipped + 耗时 + 已用额度/Token；询问可选 DOCX 与 07 网页包"])
 
     style U1 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
     style U2 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
@@ -170,6 +171,7 @@ flowchart TD
     style Degrade fill:#fef2f2,stroke:#dc2626,stroke-width:1.5px,color:#991b1b
     style BuildFinal fill:#f0fdf4,stroke:#16a34a,stroke-width:2px,color:#166534
     style QA fill:#f0fdf4,stroke:#16a34a,stroke-width:2px,color:#166534
+    style Package fill:#f0fdf4,stroke:#16a34a,stroke-width:2px,color:#166534
     style Report fill:#dcfce7,stroke:#15803d,stroke-width:2px,color:#14532d
 ```
 
