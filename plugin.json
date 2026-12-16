@@ -1,8 +1,8 @@
 {
   "name": "scan-doc-reflow",
-  "displayName": "Scan Doc Reflow (扫描文档与笔记纯净三格式重排)",
-  "version": "1.2.0",
-  "description": "Reflow scanned PDFs, textbooks, papers, and handwritten note images into print-ready PDF, structured JSON, and Markdown+image by default (with opt-in editable OMML DOCX and framework-agnostic web/knowledge-base bundle) via Cloud Route A or Local-OCR Route B.",
+  "displayName": "Scan Doc Reflow (扫描文档与笔记纯净重排)",
+  "version": "1.3.0",
+  "description": "Reflow scanned PDFs, textbooks, papers, and handwritten note images into print-ready PDF plus one clean, style-free readable Markdown+image package by default via Cloud Route A or Local-OCR Route B. A framework-agnostic 07_网页与知识库准备 data package supports web/knowledge-base use and is the sole downstream source for editable OMML Word (.docx); requesting .docx requires notifying the user that 07 must be generated first, then immediately building Word from its chapter-split Markdown, complete structured JSON, and images.",
   "author": {
     "name": "3164348723qq-cell",
     "url": "https://github.com/3164348723qq-cell"
@@ -13,8 +13,9 @@
     "url": "https://github.com/3164348723qq-cell/scan-doc-reflow"
   },
   "suggestedPrompts": [
-    "帮我把这份扫描 PDF 重排为阅读打印 PDF、结构化 JSON 和 Markdown 工程源",
+    "帮我把这份扫描 PDF 重排为阅读打印 PDF 和一份纯净可读的 Markdown+图片包",
     "我有一组清晰手写学习笔记图片，请走不依赖云端 OCR 的本地路线重排",
+    "我需要可编辑 Word（.docx）；请先说明并生成 07_网页与知识库准备，再立即从 07 数据构建 Word",
     "先帮我体检本机环境与硬件，引导配置适合我的 OCR 重排路线"
   ]
 }

@@ -4,9 +4,11 @@
 
 实际脚本命令、opt-in `--profile question-bank`、`--author` / `--subject` / `--version` / `--date` / `--meta-json`、证据徽章、核对台绑定与 Windows 编码说明见 [构建与 QA 参考](../skills/scan-doc-reflow/references/build-and-qa.md)。通用默认不施加题库规则；OCR 分片 `--start-page` / `--page-map` 与 resume 溯源见 [P1 说明](p1-reliability.md)。下图是任务流程，未运行的审阅、额度／Token 统计不会由构建器或打包器自动补成通过。
 
+> **Word（`.docx`）强制提示规则**：只要用户提出需要 Word（`.docx`），Agent **必须**先明确告知：请求 `.docx` 需要先生成 `07_网页与知识库准备/`，且 `07_` 完成后会立即启动 `.docx` 构建。所有其他 `.docx` 生成路线均已移除，Word 只从 `07_` 的章节化纯净 Markdown、完整结构化 JSON 与 `image/` 下游构建。
+
 - **橙色节点**：需要用户拍板的 3 个关键决策点；
 - **红色节点**：降级模式与诚实标注分支；
-- **绿色节点**：默认三格式纯净交付（按需可选 DOCX 与 07 网页数据包）、几何与渲染质检门禁、透明收工汇报。
+- **绿色节点**：`05_最终交付/` 仅含 PDF 与一份纯净可读 Markdown 的默认交付，以及按需生成的 `07_` 数据源与唯一 Word 下游路线。
 
 ---
 
@@ -23,7 +25,7 @@ flowchart TD
     TextCheck -->|"否 / 图片输入"| U1
 
     U1{"【用户决策 ①】确认页序、book_map 与样页数（默认报 总页数 × 10%，支持自定义）"}
-    U1 -->|"确认样页范围"| SampleRun["2. 极速样页小闭环：仅切所选样页上传云端识别 + 针对性校对，生成 02_样页审阅 默认三格式成品（按需可选 DOCX）"]
+    U1 -->|"确认样页范围"| SampleRun["2. 极速样页小闭环：仅切样页上传云端识别 + 校对，交付样页 PDF + 纯净可读样页 MD+image；编译稿/骨架 JSON/sample_print_stage 留 01_工程，不建 DOCX"]
     SampleRun --> U2{"【用户决策 ②】审阅样页：定版型风格 + 提前交代避坑与注意事项"}
     U2 -->|"需调整版式"| ReviseSample["旧样页归档至 改版记录/vN_说明/，按意见调整后重出样页"]
     ReviseSample --> U2
@@ -52,12 +54,19 @@ flowchart TD
     U3 --> ApplyFix["Agent 二次核验红圈局部裁片防误读 → 按锚点批量回填修正并同步疑点状态"]
     ApplyFix --> BuildFinal
 
-    BuildFinal["6. build_deliverables --qa-out：默认 PDF/JSON/MD+image（可选 DOCX / 16k / 哨兵书签）；打印 HTML 在 byproducts"]
-    BuildFinal --> QA["PDF/HTML/表格几何/写字横线硬门禁（启用 DOCX 时追加 XML 全检 + Office 静默渲染）"]
+    BuildFinal["6. 构建 05_最终交付：打印 PDF（可含拼版）+ 一份纯净完整 Markdown+image；编译 MD/骨架 JSON/print_stage 留 01_工程"]
+    BuildFinal --> QA["PDF / 打印 HTML / 表格几何 / 写字横线 + 纯净 Markdown 无包装杂质硬门禁"]
     QA -->|"发现渲染或几何异常"| FixQA["单向回改 Markdown 或 --print-css / --theme-css，严禁手改 print_stage.html"]
     FixQA --> BuildFinal
     QA -->|"实测检查完成"| Package["audit_deliverables --html → package_delivery：QA 归档 + manifest + 完整 SHA256SUMS；validate_project --stage delivery"]
-    Package -->|"检查状态与证据"| Report(["完成交付：如实报告 pass/warn/degraded/skipped + 耗时 + 已测额度/Token；询问可选 DOCX 与 07 网页包"])
+    Package -->|"检查状态与证据"| Report(["完成默认交付：如实报告 PDF+纯净 MD、pass/warn + 耗时 + 已测额度/Token；询问 07 数据包或 Word"])
+    Report --> Ask{"用户需要 07 或 Word？"}
+    Ask -->|"否"| Done(["结束"])
+    Ask -->|"网页 / 知识库"| Export07["生成 07_网页与知识库准备/book-slug/：manifest / full.md / chapters / 完整 structured_content.json / image"]
+    Ask -->|"Word：必须先强制告知 07 前置"| Export07
+    Export07 -->|"仅网页 / 知识库"| Done
+    Export07 -->|"用户要求 Word"| WordBuild["仅从 07 章节纯净 MD + 完整结构化 JSON + image 构建 DOCX，并执行 4 级 Word QA"]
+    WordBuild --> Done
 
     style U1 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
     style U2 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
@@ -65,6 +74,8 @@ flowchart TD
     style Degrade fill:#fef2f2,stroke:#dc2626,stroke-width:1.5px,color:#991b1b
     style BuildFinal fill:#f0fdf4,stroke:#16a34a,stroke-width:2px,color:#166534
     style QA fill:#f0fdf4,stroke:#16a34a,stroke-width:2px,color:#166534
+    style Export07 fill:#f0fdf4,stroke:#16a34a,stroke-width:2px,color:#166534
+    style WordBuild fill:#f0fdf4,stroke:#16a34a,stroke-width:2px,color:#166534
     style Report fill:#dcfce7,stroke:#15803d,stroke-width:2px,color:#14532d
 ```
 
@@ -83,7 +94,7 @@ flowchart TD
     TextLayer -->|"否 / 图片输入"| U1
 
     U1{"【用户决策 ①】确认页序、book_map 与样页数（默认报 总页数 × 10%，支持自定义）"}
-    U1 -->|"确认样页范围"| SampleRun["2. 极速样页小闭环：仅对所选样页运行本地 OCR（跑完即释显存），生成 02_样页审阅 默认三格式成品（按需可选 DOCX）"]
+    U1 -->|"确认样页范围"| SampleRun["2. 极速样页小闭环：仅对样页运行本地 OCR（跑完即释显存），交付样页 PDF + 纯净可读样页 MD+image；编译稿/骨架 JSON/sample_print_stage 留 01_工程，不建 DOCX"]
     SampleRun --> U2{"【用户决策 ②】审阅样页：定版型 + 提前交代避坑注意事项 + 敲定 B1/B2 主副策略"}
     U2 -->|"需调整版式"| ReviseSample["上一版归档至 改版记录/vN_说明/，按意见调整后重出样页"]
     ReviseSample --> U2
@@ -108,12 +119,19 @@ flowchart TD
     U3 --> ApplyFix["Agent 二次核验红圈局部裁片防误读 → 按锚点批量回填修正并同步疑点状态"]
     ApplyFix --> BuildFinal
 
-    BuildFinal["6. build_deliverables --qa-out：默认 PDF/JSON/MD+image（可选 DOCX / 16k / 哨兵书签）；打印 HTML 在 byproducts"]
-    BuildFinal --> QA["PDF/HTML/表格几何/写字横线硬门禁（启用 DOCX 时追加 XML 全检 + Office 静默渲染）"]
+    BuildFinal["6. 构建 05_最终交付：打印 PDF（可含拼版）+ 一份纯净完整 Markdown+image；编译 MD/骨架 JSON/print_stage 留 01_工程"]
+    BuildFinal --> QA["PDF / 打印 HTML / 表格几何 / 写字横线 + 纯净 Markdown 无包装杂质硬门禁"]
     QA -->|"发现渲染或几何异常"| FixQA["单向回改 Markdown 或 --print-css / --theme-css，严禁手改 print_stage.html"]
     FixQA --> BuildFinal
     QA -->|"实测检查完成"| Package["audit_deliverables --html → package_delivery：QA 归档 + manifest + 完整 SHA256SUMS；validate_project --stage delivery"]
-    Package -->|"检查状态与证据"| Done(["完成交付：如实报告 pass/warn/degraded/skipped + 已测耗时/Token（无云端额度）；询问可选 DOCX 与 07 网页包"])
+    Package -->|"检查状态与证据"| Report(["完成默认交付：如实报告 PDF+纯净 MD、pass/warn + 耗时 + 本地 Token（无云端额度）；询问 07 数据包或 Word"])
+    Report --> Ask{"用户需要 07 或 Word？"}
+    Ask -->|"否"| Done(["结束"])
+    Ask -->|"网页 / 知识库"| Export07["生成 07_网页与知识库准备/book-slug/：manifest / full.md / chapters / 完整 structured_content.json / image"]
+    Ask -->|"Word：必须先强制告知 07 前置"| Export07
+    Export07 -->|"仅网页 / 知识库"| Done
+    Export07 -->|"用户要求 Word"| WordBuild["仅从 07 章节纯净 MD + 完整结构化 JSON + image 构建 DOCX，并执行 4 级 Word QA"]
+    WordBuild --> Done
 
     style U1 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
     style U2 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
@@ -121,11 +139,15 @@ flowchart TD
     style MechOnly fill:#fef2f2,stroke:#dc2626,stroke-width:1.5px,color:#991b1b
     style BuildFinal fill:#f0fdf4,stroke:#16a34a,stroke-width:2px,color:#166534
     style QA fill:#f0fdf4,stroke:#16a34a,stroke-width:2px,color:#166534
-    style Done fill:#dcfce7,stroke:#15803d,stroke-width:2px,color:#14532d
+    style Export07 fill:#f0fdf4,stroke:#16a34a,stroke-width:2px,color:#166534
+    style WordBuild fill:#f0fdf4,stroke:#16a34a,stroke-width:2px,color:#166534
+    style Report fill:#dcfce7,stroke:#15803d,stroke-width:2px,color:#14532d
 ```
 
 ## 3. 实际构建与验收状态
 
-使用 [参考中的四步命令](../skills/scan-doc-reflow/references/build-and-qa.md#构建--内容审计--打包--验收)：构建器写 `--qa-out .../build_qa.json`，内容审计写 `--out .../content_audit.json`，打包器读取两者，最后交付验证检查全覆盖哈希和 QA 绑定。`fail` 阻断；`warn` 是提示，`degraded` 表示能力降级，`not_run` 表示分项未执行。未安装 Office 渲染器是降级，已安装引擎全部渲染失败是失败，不能当作普通降级通过。
+使用 [参考中的四步命令](../skills/scan-doc-reflow/references/build-and-qa.md#构建--内容审计--打包--验收)：构建器写 `--qa-out .../build_qa.json`，内容审计写 `--out .../content_audit.json`，打包器读取两者，最后交付验证检查全覆盖哈希、QA 绑定与 `05_最终交付/` 纯净度。默认门禁只针对打印 PDF、纯净可读 Markdown 及 `01_工程/` 打印中间层；`05_` 出现骨架 JSON、打印编译 Markdown、HTML 或 `.docx` 均不符合 1.3.0 交付契约。`fail` 阻断；`warn` 是提示，`degraded` 表示能力降级，`not_run` 表示分项未执行。
 
-异源徽章依据 `--verification-json` 的实际范围和源 Markdown／书名／版本绑定；只抽检的证据标为异源抽检，无证据为待核验。历史样页接入需要有效绑定或带原因的显式覆盖，原图缓存失配会从锁定 PDF 重渲染。显示日期由 `--date` / meta-json 提供，实际构建时间只记录在审计时间戳中。
+`07_` 的常规网页/知识库导出按需执行；只有用户请求 Word 时才进入下游 Word 构建与 4 级 QA（静态 XML + Word / WPS / LibreOffice 静默渲染）。无已安装 Office 渲染器记 `degraded`，已安装引擎全部渲染失败记 `fail`，未请求或未执行记 `not_run`；这些状态不改变默认 `05_最终交付/` 不构建 `.docx` 的契约。
+
+异源徽章依据 `--verification-json` 的实际范围和干净交付 Markdown／书名／版本绑定；只抽检的证据标为异源抽检，无证据为待核验。历史样页接入需要有效绑定或带原因的显式覆盖，原图缓存失配会从锁定 PDF 重渲染。显示日期由 `--date` / meta-json 提供，实际构建时间只记录在审计时间戳中；现有脚本的契约迁移兼容细节以 [build-and-qa.md](../skills/scan-doc-reflow/references/build-and-qa.md) 与 [p1-reliability.md](p1-reliability.md) 为准。

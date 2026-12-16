@@ -1,11 +1,13 @@
 # 扫描文档与笔记重排助手 · 首次使用引导
 
-欢迎使用扫描文档与学习笔记重排工作流。本工具可将扫描版 PDF 或成组学习笔记/讲义图片，高保真重排为四种开箱即用的纯净成品格式（交付完成后还可按需导出通用知识库/网页数据包）：
+欢迎使用扫描文档与学习笔记重排工作流。本工具可将扫描版 PDF 或成组学习笔记/讲义图片，默认高保真重排为 **阅读打印 PDF + 一份纯净、零样式、完整可读的 Markdown+图片包**；工程编译稿与打印中间物留在 `01_工程/`，不会混入交付目录：
 
-- **阅读打印 PDF**（带单调层级书签、平滑实心填空横线与清晰公式排版）
-- **可编辑 Word（`.docx`）**（原生可编辑 OMML 数学公式、原生表格与高清插图）
-- **结构化 JSON**（章节标题、公式与图表结构索引）
-- **Markdown 工程源**（`markdown-with-picture/` 规范结构，作为唯一内容真相源，便于长期二次维护）
+- **阅读打印 PDF**（可含拼版打印页；带单调层级书签、平滑实心填空横线与清晰公式排版）
+- **纯净完整 Markdown 包**（`markdown-with-picture/<项目名>.md` + `image/`；标准 CommonMark/GFM、普通 `$` 数学定界符、干净正文/表格/Callout，零 HTML/CSS/SVG 打印包装杂质）
+- **按需 `07_网页与知识库准备/<book-slug>/`**（框架无关、零样式的 `manifest.json`、`full.md`、章节 Markdown、完整 `structured_content.json`、有图时的全 ASCII 小写 `image/`；也是 Word 的唯一上游）
+- **可编辑 Word（`.docx`）**（仅在用户请求后，先生成 `07_`，再从 07 的纯净章节 Markdown + 完整结构化 JSON + 图片下游构建，生成物留在 `07_网页与知识库准备/<book-slug>/<项目名>.docx`）
+
+> **Word（`.docx`）强制提示规则**：只要用户提出需要 Word（`.docx`），Agent **必须**先明确告知用户：请求 `.docx` 需要先生成 `07_网页与知识库准备/`，且 `07_` 完成后会立即启动 `.docx` 构建。所有其他 `.docx` 生成路线均已移除。
 
 ---
 
@@ -17,23 +19,31 @@ flowchart LR
     Lock --> Route{"② 选择路线"}
     Route -->|"云端 A 路线"| A["云端主力 + 本地重点校验"]
     Route -->|"本地 B 路线"| B["纯本地双模型串行 / 单模型"]
-    A --> Sample["③ 极速出样页定版型"]
+    A --> Sample["③ 样页定版：PDF + 纯净可读 Markdown"]
     B --> Sample
     Sample -->|"审批通过"| Full["④ 全量识别 + 精准校验"]
     Full --> Check["⑤ 导图重绘 + 双页核对台清疑点（按需）"]
-    Check --> Out(["⑥ 交付纯净三格式成品（按需可选 DOCX / 07 网页包）与耗时/Token 报告"])
+    Check --> Out["⑥ 交付 PDF + 纯净完整 Markdown"]
+    Out --> Ask{"需要 07 数据包或 Word？"}
+    Ask -->|"否"| Report(["收工汇报：成品、耗时与 Token"])
+    Ask -->|"网页/知识库"| Export07["生成 07_网页与知识库准备/book-slug/"]
+    Ask -->|"Word（先强制告知）"| Export07
+    Export07 -->|"仅网页/知识库"| Report
+    Export07 -->|"用户要求 Word"| Word["仅从 07 章节 MD + 完整结构化 JSON + 图片构建 DOCX"]
+    Word --> Report
 
     style Lock fill:#fff7ed,stroke:#ea580c,color:#9a3412
     style Sample fill:#fff7ed,stroke:#ea580c,color:#9a3412
     style Check fill:#fff7ed,stroke:#ea580c,color:#9a3412
     style Out fill:#dcfce7,stroke:#15803d,color:#14532d
+    style Export07 fill:#dcfce7,stroke:#15803d,color:#14532d
 ```
 
 > 完整的端到端细节与目录规范可按需查阅同仓库文档：
 > - 云端与多路线总览：[route-a-cloud.md](./route-a-cloud.md)
 > - 不依赖云端 OCR 的本地识别手册：[route-b-local.md](./route-b-local.md)
 > - 项目目录与交付规范：[folder-spec.md](./folder-spec.md)
-> - 可选通用网页/知识库导出规范：[web-export-spec.md](./web-export-spec.md)
+> - `07_` 网页/知识库数据源与 Word 唯一上游规范：[web-export-spec.md](./web-export-spec.md)
 
 ---
 
@@ -100,7 +110,9 @@ flowchart LR
 
 ### 步骤 3：进入正式项目建项与样页定版
 
-完成以上引导并保存本地初始化状态后，助手会按[folder-spec.md](./folder-spec.md)在原件旁自动创建项目目录、只读锁定原件并率先输出 **约 10% 的代表样页** 供你定版型与提前交代避坑注意事项；样页通过审批后，再全自动推进全量识别、精准校验、集中疑点核对（如存在原件疑点）与最终纯净三格式成品交付，收工后按需询问是否补充导出 Word（`.docx`）或通用知识库/网页数据包。
+完成以上引导并保存本地初始化状态后，助手会按[folder-spec.md](./folder-spec.md)在原件旁自动创建项目目录、只读锁定原件并率先输出 **约 10% 的代表样页 PDF + 纯净可读样页 Markdown+图片** 供你定版型与提前交代避坑注意事项；样页期不生成 `.docx`，编译 Markdown、骨架 JSON 与 `sample_print_stage.html` 均留在 `01_工程/`。样页通过审批后，再自动推进全量识别、精准校验、集中疑点核对（如存在原件疑点）与最终 **打印 PDF + 一份纯净可读 Markdown** 交付。
+
+收工后可询问是否需要 `07_网页与知识库准备/` 通用数据包或 Word（`.docx`）。一旦你要求 Word，助手必须先说明“必须先生成 `07_`，随后立即构建 `.docx`”，并按该唯一路线执行；不会从打印编译源或样页直接生成。
 
 ---
 

@@ -3,6 +3,51 @@
 All page numbers in page maps are **one-based source PDF pages**, independent of
 printed page labels. No book-specific correction rules are installed.
 
+## 1.3.0 delivery contract and script compatibility
+
+The normative 1.3.0 contract separates engineering state from shipped reading
+artifacts:
+
+- `01_工程/` owns HTML/CSS/SVG-coupled print-compilation Markdown, intermediate
+  `print_stage.html` / `sample_print_stage.html`, and lightweight
+  heading/metadata/`build_binding` skeleton JSON.
+- `02_样页审阅/` delivers sample PDF(s) plus a clean readable sample
+  `markdown-with-picture/` package; it never builds `.docx`.
+- `05_最终交付/` contains only print-ready PDF(s), one clean style-free complete
+  `markdown-with-picture/<book>.md` + `image/`, `delivery_manifest.json`, and
+  `SHA256SUMS.txt`.
+- `07_网页与知识库准备/<book-slug>/` contains `manifest.json`, `full.md`,
+  chapter/unit-split `chapters/*.md`, complete `structured_content.json` (or
+  `<book-slug>.json`, with the chosen path recorded in `manifest.files`),
+  all-ASCII lowercase `image/` when figures exist, and optional
+  `search_index.json`. It is the sole upstream source for requested Word
+  generation.
+
+Current repository scripts are the pre-migration baseline for parts of this
+contract, and these facts are retained here so documentation never overclaims
+implemented behavior:
+
+- `_metadata.DEFAULT_DELIVERY_FORMATS` still resolves to `pdf,json,md`;
+  `init_project.py` still accepts `--include-docx` and `--formats`;
+  `build_deliverables.py` still unconditionally writes the lightweight
+  `<book>.json` skeleton into `outdir` even when `json` is omitted from
+  `--formats`, copies the input Markdown verbatim instead of extracting a
+  wrapper-free clean deliverable, and still supports parallel print-source DOCX
+  export; `package_delivery.py` / `validate_project.py` still resolve that
+  legacy format set; and `build_defect_workbench.py` still looks for the
+  same-name binding JSON beside candidate PDFs rather than under `01_工程/`.
+  At the rule/contract level, those direct print-source DOCX flags and the
+  parallel `build_deliverables.py` DOCX export are **deprecated** in favor of
+  downstream `07_` generation.
+- `export_web_ready.py` currently emits `manifest.json`, `full.md`, `chapters/`,
+  `image/`, and optional `search_index.json`, but does not yet emit the complete
+  `structured_content.json` or run a downstream Word build. Emitting the
+  complete structured content and consuming it for Word are implementation
+  follow-up items; they are not satisfied by copying the lightweight skeleton.
+- Clean-deliverable extraction, relocation of skeleton JSON to `01_工程/`, and
+  updates to packaging/validation for the PDF + clean Markdown delivery set are
+  likewise code follow-up items tracked against the 1.3.0 contract.
+
 ## Page maps and block assembly
 
 ```powershell
@@ -42,20 +87,22 @@ removal, or fill-blank deletion.
 Use `build_deliverables.py --qa-out project/06_归档QA/format_qa_matrix.json`
 with the existing build arguments. QA includes source/artifact hashes, actual
 build timestamps and elapsed time, `pandoc_warnings`, and `toc_resolution` with
-`resolved`, `ambiguous`, and `unresolved` lists. H1–H4 bookmarks match the
-structured JSON heading depth. Unresolved/ambiguous entries are omitted from
+`resolved`, `ambiguous`, and `unresolved` lists. H1–H4 bookmarks derive from the
+print-compilation structure retained in `01_工程/`. Unresolved/ambiguous entries are omitted from
 bookmarks and produce a QA warning; page numbers are never filled in from the
 cursor. The importable TOC API retains its list return; use
 `return_resolution=True` to receive `(toc, summary)`.
 
-Pandoc stderr is recorded by conversion stage and severity, including DOCX AST
-and HTML-table conversion stages. Converter errors and warnings about failed
+Pandoc stderr is recorded by conversion stage and severity. For requested
+downstream Word generation from `07_`, this includes DOCX AST and table
+conversion stages; direct print-source DOCX conversion remains a deprecated
+legacy compatibility path. Converter errors and warnings about failed
 conversions block QA; other converter warnings produce `warn`. Math checks
 validate nested environment names, unclosed/extra environments, dollar
 boundaries and isolated operators. Code examples and escaped dollars are
 shielded.
 
-Word/WPS automation treats reused/unknown COM instances as borrowed: only a
+Downstream Word QA from `07_` uses Office automation, which treats reused/unknown COM instances as borrowed: only a
 positively identified new headless process may be hidden or quit. The document
 has its own close-finally block. Normal, error and timeout exits attempt cleanup
 only for process IDs absent from a successful pre-snapshot and still headless.
@@ -67,23 +114,33 @@ Office behavior still depends on the local renderer.
 ## Content audits
 
 ```powershell
-python -B skills/scan-doc-reflow/scripts/audit_deliverables.py --md project/05_最终交付/markdown-with-picture/Notes.md --pdf project/05_最终交付/Notes.pdf --docx project/05_最终交付/Notes.docx --out project/06_归档QA/content_audit.json
+python -B skills/scan-doc-reflow/scripts/audit_deliverables.py --md project/05_最终交付/markdown-with-picture/Notes.md --pdf project/05_最终交付/Notes.pdf --html project/01_工程/byproducts/print_stage.html --out project/06_归档QA/content_audit.json
+```
+
+When the user requested downstream Word, audit that artifact from its `07_`
+output location separately:
+
+```powershell
+python -B skills/scan-doc-reflow/scripts/audit_deliverables.py --md project/07_网页与知识库准备/notes/full.md --docx project/07_网页与知识库准备/notes/Notes.docx --out project/06_归档QA/word_content_audit.json
 ```
 
 Add `--profile question-bank` (legacy alias: `exercise`) or `--check-numbering` to opt into `NN.` continuity and
 stem/option/answer pairing checks. Ordinary prose does not enable them. `--text`
-can audit an additional UTF-8 text stream. Output includes measured input
-SHA-256/byte bindings, check-level status, missing prose excerpts, logical cell
-coordinates and DOCX package failures. Failures return exit code 1.
+can audit an additional UTF-8 text stream. Current script output includes
+measured input SHA-256/byte bindings, check-level status, missing prose
+excerpts, logical cell coordinates, and DOCX package failures when a downstream
+Word artifact is audited. The 1.3.0 target additionally requires clean-Markdown
+wrapper-clutter checks; that quality gate remains a code follow-up item.
+Failures return exit code 1.
 
 Prose is compared sequentially after removing formatting and source math.
 Inserted formula/page-number noise is tolerated; footnote bodies are checked
 separately to allow pagination to move them. DOCX tables are compared by logical
 cell position, expanding spans and comparing linear formula text across TeX and
 OMML. This is a text-fidelity check, not a proof of mathematical equivalence.
-PDF prose uses its text layer; PDF cell topology is explicitly `not_run`, with
-DOCX providing the logical-cell audit. Scanned/image-only PDFs require OCR or a
-separate text stream. DOCX checks include style definitions/dependencies,
+PDF prose uses its text layer; PDF cell topology is explicitly `not_run`, while
+requested downstream Word provides the logical-cell audit from `07_`.
+Scanned/image-only PDFs require OCR or a separate text stream. DOCX checks include style definitions/dependencies,
 footnote/endnote definitions, relationship IDs/targets, XML and ZIP integrity.
 These checks supplement visual review.
 
@@ -94,15 +151,24 @@ python -B skills/scan-doc-reflow/scripts/package_delivery.py --project project -
 python -B skills/scan-doc-reflow/scripts/validate_project.py --project project --stage delivery
 ```
 
-Packaging reads an existing build (default three-format `pdf,json,md`, or explicit `--formats` including opt-in `docx`), re-evaluates measured QA and
+Under the 1.3.0 contract, packaging validates the PDF + clean readable Markdown
+delivery set and rejects skeleton JSON, print-compilation Markdown, HTML, or
+`.docx` leaks in `05_最终交付/`. Requested Word QA consumes `07_` and is recorded
+for that downstream build without changing the default delivery set.
+
+Current `package_delivery.py` still defaults to the legacy `pdf,json,md` format
+set (and explicit formats including `docx`); it re-evaluates measured QA and
 validates bindings, then writes all eight required archive summaries and
-`delivery_manifest.json`. It preserves existing source-defect and OCR telemetry
+`delivery_manifest.json`. That default and its format-aware checks are code
+follow-up items for the new contract. Packaging preserves existing source-defect and OCR telemetry
 records. Without evidence, content review is `not_run`, source defects are
 `unknown`, OCR metrics are null/`not_run`, and unmeasured timing is null/`unknown`.
 Only supplied measured build timing is copied. Visual review remains separately
 `not_run`; packaging does not claim an accuracy percentage or an Office render
-that never occurred. Incomplete gate summaries (or `docx.status == "skipped"` when
-the manifest requires `docx`) fail delivery validation.
+that never occurred. Incomplete gate summaries fail delivery validation. Under
+the current legacy script baseline, `docx.status == "skipped"` is still
+considered when the old manifest format set requires `docx`; downstream Word
+QA from `07_` is evaluated only when requested.
 
 `05_最终交付/SHA256SUMS.txt` is written last and covers **every file recursively**,
 including `delivery_manifest.json`, excluding only the root checksum file
@@ -115,8 +181,10 @@ by SHA-256 and size. Source-lock checksum lists retain their existing scope.
 
 CI syntax-checks all scripts, runs `python -B -m unittest discover -s tests -v` (locally prefer `python -B -X utf8 -m unittest discover -s tests -v`),
 and retains the original init/validate/web-export smoke test. Tests create all
-temporary files under the repository and exercise real Pandoc/PyMuPDF DOCX/PDF
-paths plus mocked COM/network boundaries.
+temporary files under the repository and exercise real Pandoc/PyMuPDF
+DOCX/PDF paths plus mocked COM/network boundaries. Existing tests still cover
+the legacy three-format default and direct print-source DOCX compatibility
+until the corresponding implementation migration lands.
 
 Build profile `default` remains general-purpose; selecting the audit profile
 does not enable question-bank formatting in the builder. The builder needs its

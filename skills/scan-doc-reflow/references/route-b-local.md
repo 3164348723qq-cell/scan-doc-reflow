@@ -1,7 +1,9 @@
 # 纯本地 OCR 扫描重排指南
 
-> **适用对象**：希望**不依赖任何云端 OCR 平台**，将扫描版教材、讲义、论文 PDF 或成组学习笔记图片，在本机完成识别、校对与高质量重排（默认输出阅读打印 PDF、结构化 JSON 与 Markdown 工程源；按需可选 `.docx` 与通用知识库/网页数据包）的普通用户与执行 Agent。
+> **适用对象**：希望**不依赖任何云端 OCR 平台**，将扫描版教材、讲义、论文 PDF 或成组学习笔记图片，在本机完成识别、校对与高质量重排（默认交付阅读打印 PDF + 一份纯净、零样式、完整可读的 Markdown+图片包；按需生成 `07_网页与知识库准备/`，且 Word 只能从 `07_` 下游构建）的普通用户与执行 Agent。
 > 项目目录结构请同步参照[folder-spec.md](./folder-spec.md)。
+
+> **Word（`.docx`）强制提示规则**：只要用户提出需要 Word（`.docx`），Agent **必须**先明确告知用户：请求 `.docx` 需要先生成 `07_网页与知识库准备/`，且 `07_` 完成后会立即启动 `.docx` 构建。所有其他 `.docx` 生成路线均已移除。
 
 ---
 
@@ -58,7 +60,7 @@ flowchart TD
     TextLayer -->|"否 / 图片输入"| U1
 
     U1{"【用户决策 ①】确认页序、book_map（含前言/目录映射）与样页数（默认报 总页数 × 10%）"}
-    U1 -->|"确认样页范围"| SampleOCR["2. 极速样页小闭环：仅对所选样页运行本地 OCR，生成 02_样页审阅 默认三格式成品（可选 DOCX）"]
+    U1 -->|"确认样页范围"| SampleOCR["2. 极速样页小闭环：仅对样页运行本地 OCR，交付样页 PDF + 纯净可读样页 MD+image；编译稿/骨架 JSON/sample_print_stage 留 01_工程，不建 DOCX"]
     SampleOCR --> U2{"【用户决策 ②】审阅样页：定版型 + 提前交代避坑注意事项 + 敲定 B1/B2 主副策略"}
     U2 -->|"需调整版式"| ReviseSample["上一版归档至 改版记录/vN_说明/，调整后重出样页"]
     ReviseSample --> U2
@@ -83,16 +85,26 @@ flowchart TD
     U3 --> ApplyFix["Agent 二次核验红圈裁片防误读 → 按精确锚点批量回填修正并同步疑点状态"]
     ApplyFix --> BuildFinal
 
-    BuildFinal["6. build_deliverables --qa-out：默认 PDF/JSON/MD+image（可选 DOCX / 16k / 哨兵书签）；打印 HTML 在 byproducts"]
-    BuildFinal --> RenderQA["PDF/HTML/表格几何/写字横线硬门禁（启用 DOCX 时追加 XML 全检 + Office 静默渲染）"]
+    BuildFinal["6. 构建 05_最终交付：打印 PDF（可含拼版）+ 一份纯净完整 Markdown+image；编译 MD/骨架 JSON/print_stage 留 01_工程"]
+    BuildFinal --> RenderQA["PDF / 打印 HTML / 表格几何 / 写字横线 + 纯净 Markdown 无包装杂质硬门禁"]
     RenderQA -->|"发现渲染或几何异常"| FixFormula["单向回改 Markdown 或 --print-css / --theme-css，严禁手改 print_stage.html"]
     FixFormula --> BuildFinal
     RenderQA -->|"实测检查完成"| Package["audit_deliverables --html → package_delivery：QA 归档 + manifest + 全量 SHA256SUMS；validate_project --stage delivery"]
-    Package -->|"核验通过"| Done(["完成交付：如实回报 pass/warn/degraded/skipped + 耗时 + 本地 Token；询问可选 DOCX 与 07 网页包"])
+    Package -->|"核验通过"| Report(["完成默认交付：如实回报 PDF+纯净 MD、pass/warn + 耗时 + 本地 Token；询问 07 数据包或 Word"])
+    Report --> Ask{"用户需要 07 或 Word？"}
+    Ask -->|"否"| Done(["结束"])
+    Ask -->|"网页 / 知识库"| Export07["生成 07_网页与知识库准备/book-slug/：manifest / full.md / chapters / 完整 structured_content.json / image"]
+    Ask -->|"Word：必须先强制告知 07 前置"| Export07
+    Export07 -->|"仅网页 / 知识库"| Done
+    Export07 -->|"用户要求 Word"| WordBuild["仅从 07 章节纯净 MD + 完整结构化 JSON + image 构建 DOCX，并执行 4 级 Word QA"]
+    WordBuild --> Done
 
     style U1 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
     style U2 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
     style U3 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
+    style Export07 fill:#f0fdf4,stroke:#16a34a,stroke-width:2px,color:#166534
+    style WordBuild fill:#f0fdf4,stroke:#16a34a,stroke-width:2px,color:#166534
+    style Report fill:#dcfce7,stroke:#15803d,stroke-width:2px,color:#14532d
     style MechOnly fill:#fef2f2,stroke:#dc2626,stroke-width:1.5px,color:#991b1b
     style BuildFinal fill:#f0fdf4,stroke:#16a34a,stroke-width:2px,color:#166534
     style RenderQA fill:#f0fdf4,stroke:#16a34a,stroke-width:2px,color:#166534
@@ -114,7 +126,7 @@ flowchart TD
 
 ### 第 2 步：极速先出样页定版型（在全量识别与疑点核对之前）
 
-- **绝不先跑全量**：只针对刚敲定的样页运行本地 OCR，几分钟内即交付 `02_样页审阅/` 默认三格式成品（可选 `.docx`）与预览图（打印中间 HTML 落盘至 `01_工程/byproducts/sample_print_stage.html`，此阶段**不建立**全书疑点核对台）。
+- **绝不先跑全量，样页期不建 DOCX**：只针对刚敲定的样页运行本地 OCR，交付 **样页 PDF + 纯净可读样页 `markdown-with-picture/<项目名>.md` + `image/`** 与预览图到 `02_样页审阅/`。样页打印编译 Markdown 与轻量骨架 JSON 留在 `01_工程/01_样页/05_排版构建/`，`sample_print_stage.html` 落盘至 `01_工程/byproducts/`，三者不得进入 `02_样页审阅/`；此阶段**不建立**全书疑点核对台。
 - **样页三大价值**：① 确认字号、行距、公式、表格与插图风格；② 让用户提前指出整本书的避坑与注意事项（如页眉格干扰、专业符号习惯、模糊题处理口径）；③ 顺带对比两款本地引擎在本书上的表现，决定全量采用「速度型主跑 + 高精度精准校验」还是「高精度主跑 + 速度型补漏」。
 - **审批门控**：样页如需修改，将上一版快照归档至 `02_样页审阅/改版记录/vN_说明/`；**未经用户明确通过审批，不得启动全量识别**。
 
@@ -142,7 +154,7 @@ flowchart TD
    - **第二层（可选评分器）**：若已部署多候选评分器且两候选均通过机械检查，可做块级打分辅助排序；
    - **第三层（多模态原图裁决 vs 人工终审）**：多模态 Agent 对照高分辨率原图，**字迹清晰的普通 OCR 误识（漏字、错符号、漏段、填空题漏短横线）直接修正，不混入原书疑点**（填空横线统一写为连续全角底线 `＿＿＿＿＿＿`）；只要原图本身模糊、污损遮挡、涂改歧义或疑似原书笔误无法 100% 唯一确认，**严禁私自猜测**，全部统一登记至单一真相源 `06_归档QA/source_defects.json`。
 2. **图表与表格标准**：
-   - 原理框图、架构图、流程图可采用矢量 SVG 重绘（带完整 `viewBox` 且不写死全画布纯白底框；Markdown/PDF 原生矢量呈现，DOCX 同步渲染 2x/300 DPI 高清 PNG 嵌入，确保 Word 与 WPS 均清晰无损）；真实照片或复杂手绘图按原图高清裁切放入 `markdown-with-picture/image/`（推荐纯 ASCII 小写文件名，禁止建 `assets/` 目录）。
+   - 原理框图、架构图、流程图可采用矢量 SVG 重绘（带完整 `viewBox` 且不写死全画布纯白底框；Markdown/PDF 原生矢量呈现，`07_` 将高清图片资产统一纳入 `image/`，供下游 Word 以足够分辨率嵌入）；真实照片或复杂手绘图按原图高清裁切放入交付 `markdown-with-picture/image/`（推荐纯 ASCII 小写文件名，禁止建 `assets/` 目录）。打印编译 Markdown 与轻量骨架 JSON 仅留 `01_工程/`。
    - 所有表格统一重构为原生表格（大表格放正文顶层，不嵌套进引用块内）；定义/定理/例题/解答/易错点可使用 `> [!definition/theorem/example/solution/warning]` 语义块。
 
 ### 第 5 步：全书集中疑点核对（`04_原书疑点核对/`）
@@ -152,40 +164,35 @@ flowchart TD
   - 全部核完点击 **「⚡ 一键批处理并复制指令给 Agent」**，本地服务自动合成红圈标注图与外扩局部高清裁片、输出 `feedback_manifest.json` 并同步真相源；
   - Agent 结合红圈裁片做二次防误读核实后，按精确锚点一次性回填修订。
 
-### 第 6 步：默认三格式构建（可选 DOCX）、公式与填空横线防线及收工汇报
+### 第 6 步：PDF + 纯净可读 Markdown 构建、公式防线与硬性验收门禁
 
-最终成品纯净输出至 `05_最终交付/`（默认 `PDF / JSON / Markdown+image`，按需启用 `--include-docx` / `--formats pdf,docx,json,md` 附 `.docx`；单文件外层平铺无 `pdf/`、`docx/`、`html/`、`json/` 包装目录，零 `*.html` 泄漏；打印中间层 HTML 固定写入 `01_工程/byproducts/print_stage.html` 且严禁手改；附 `delivery_manifest.json` 与 `SHA256SUMS.txt`）。
+最终成品纯净输出至 `05_最终交付/`，只允许打印 PDF（及适用拼版 PDF）、一份 `markdown-with-picture/<项目名>.md` + `image/`、`delivery_manifest.json` 与 `SHA256SUMS.txt`；单文件外层平铺，无 `pdf/`、`docx/`、`html/`、`json/` 包装目录，零 `*.html`、零轻量骨架 `<项目名>.json`、零打印编译 Markdown、零 `.docx`。打印编译 Markdown、骨架 JSON 固定留在 `01_工程/`；打印中间层 HTML 固定写入 `01_工程/byproducts/print_stage.html` 且严禁手改。
 
-实际执行 `build_deliverables.py --qa-out .../build_qa.json` → `audit_deliverables.py --html .../print_stage.html --out .../content_audit.json` → `package_delivery.py --project ... --book ... --build-qa ... --audit-json ...` → `validate_project.py --stage delivery`。构建器只写目标交付格式、打印 HTML 和实测报告，打包器写 manifest、SHA 与八份归档；详细命令、`pass` / `warn` / `fail` / `degraded` / `skipped` / `not_run`、UTF-8 BOM／Windows shell 编码见 [build-and-qa.md](build-and-qa.md)。
+实际执行 `build_deliverables.py --qa-out .../build_qa.json` → `audit_deliverables.py --md .../05_最终交付/markdown-with-picture/<项目名>.md --pdf .../05_最终交付/<项目名>.pdf --html .../print_stage.html --out .../content_audit.json` → `package_delivery.py --project ... --book ... --build-qa ... --audit-json ...` → `validate_project.py --stage delivery`。构建器写 PDF、纯净 Markdown、打印 HTML 与实测报告，打包器写 manifest、SHA 与八份归档；详细命令、状态、UTF-8 BOM／Windows shell 编码及脚本迁移兼容说明见 [build-and-qa.md](build-and-qa.md)。
 
-通用默认 `--profile default` 不套题库规则，题库需显式 `--profile question-bank` 或配置。统一 `--author` / `--subject` / `--version` / `--date` / `--meta-json`；显示日期与 `generated_at` 分开。显式本地单路配置无异源证据时标 `仅本地单路待复核`，B1 也须有绑定当前源文稿、书名、版本的实际证据才获得异源校验／抽检徽章。核对台拒绝无绑定旧样页，原图缓存核对源 PDF 哈希、页码和图片哈希后复用。
+通用默认 `--profile default` 不套题库规则，题库需显式 `--profile question-bank` 或配置。统一 `--author` / `--subject` / `--version` / `--date` / `--meta-json`；显示日期与 `generated_at` 分开。显式本地单路配置无异源证据时标 `仅本地单路待复核`，B1 也须有绑定当前干净 Markdown、书名、版本的实际证据才获得异源校验／抽检徽章。核对台拒绝无绑定旧样页，绑定骨架留 `01_工程/`；原图缓存核对源 PDF 哈希、页码和图片哈希后复用。
 
-#### 必须内置的公式与多端渲染防线
+#### 硬性验收门禁
 
-1. **Markdown 公式写法防线（面向 Pandoc + LibreOffice StarMath）**：
-   - 禁止跨行单 `$ ... $` 定界符（跨行公式统一写为独立 `$$ ... $$` 块）；
-   - **关键防 `¿` 规则**：中文行文中切勿把孤立运算符或缺少左操作数的片段（如 `$=$`、`$+$`、`$= 1$`、`$\rightarrow$`）单独包进 `$...$`，应使用普通文本符号，否则在 LibreOffice StarMath 渲染时极易产生 `¿` 报错；
-   - 使用 Pandoc 可转换的 TeX；不支持的命令通过转换警告报告，必要时由作者改写为等价表达。构建器不自动替换 `\xlongequal` 或增广矩阵分隔符，避免对普通文档施加专用修补。
-2. **OMML 后处理与排版防线**：
-   - 静态检测 `empty_omml_slots` 与残留公式标记；失败需回改源 Markdown 重建。构建器不盲删零宽字符、改写集合差符号或给矩阵补内容；
-   - PDF 端对导语与紧随表格启用防断页（`break-after: avoid`）；允许 DOCX 为阅读与打印舒适度产生合理页数膨胀。
-3. **硬性验收门禁**：
-   - **Markdown（唯一真相源）**：`missing_images == 0`，全部采用 `image/文件名` 相对引用，填空横线统一全角 `＿＿＿＿＿＿`，广告/页眉残留命中 `0`；
-   - **打印中间层 HTML（`01_工程/byproducts/print_stage.html`）**：不进入交付目录，`external_http_refs == 0`；
-   - **PDF**：单调书签层级正常，平滑实心填空横线、`literal_dollar == 0`、`inverted_qmark == 0`、`raw_callout_tags == 0`，关键图表页抽查无重叠裁切；
-   - **DOCX（4 级自适应质检，零强迫安装办公软件）**：
-     - 先执行纯 Python Word XML 静态全检：`literal_dollar == 0`、`literal_frac == 0`、`empty_omml_slots == 0`、`raw_callout_tags == 0`、孤立运算符静态拦截与插图媒体完整；
-     - 再按本机已装软件自动探测静默导出 PDF 复测：**Microsoft Word COM → WPS COM（带防弹窗与超时保护）→ LibreOffice Headless**，确认 `inverted_qmark == 0`、`literal_dollar == 0`；
-      - 无已安装渲染器时为 `degraded`；已安装引擎全部失败时为 `fail`，不能用 XML 代替渲染通过；未启用 `--docx-render-qa` 为分项 `not_run`。借用／未知归属的 COM 实例不隐藏或退出；不要求额外安装办公软件，但须披露未完成的验证。
+1. **纯净 Markdown 交付稿**：`missing_images == 0`，全部采用 `image/文件名` 相对引用，标准 CommonMark/GFM、普通 `$` 数学定界符、填空横线统一全角 `＿＿＿＿＿＿`，广告/页眉残留命中 `0`，**零 HTML/CSS/SVG 打印包装、内联样式或脚本杂质**。
+2. **打印中间层 HTML（`01_工程/byproducts/print_stage.html`）**：仅作 PDF 渲染输入，不进入交付目录，`external_http_refs == 0`。
+3. **PDF**：单调书签层级正常，平滑实心填空横线、`literal_dollar == 0`、`inverted_qmark == 0`、`raw_callout_tags == 0`，关键图表页抽查无重叠裁切。
+4. **目录纯净度**：`05_最终交付/` 无轻量骨架 JSON、打印编译 Markdown、`*.html` 或 `.docx`；上述工程物仅在 `01_工程/`。
+5. **公式写法防线**：禁止跨行单 `$...$`；中文行文中的孤立运算符（如 `$=$`、`$+$`、`$= 1$`、`$\rightarrow$`）不要单独包进 `$...$`，避免下游 Word 的 LibreOffice StarMath 产生 `¿`。上游修复须回改工程编译源并重建干净交付稿。
+6. **诚实口径**：未做独立人工盲评时，绝不宣称具体文字/公式准确率百分比。
 
-#### 透明收工汇报必报清单（纯本地路线版）
+### 第 7 步：收工汇报、`07_` 数据包与唯一 Word 下游
 
-完成交付并写齐 `06_归档QA/` 全部汇总审计文件后，向用户提交精简真实的最终报告（**不汇报云端 OCR 额度**）：
+写齐 `06_归档QA/` 后向用户提交精简真实报告（**不汇报云端 OCR 额度**）：
 
-1. **三格式成品（及可选 DOCX）与哈希核验**：列出 `05_最终交付/` 路径、文件规模、渲染与几何门禁实测指标及校验徽章（诚实口径：未做独立人工盲评时，绝不宣称具体文字/公式准确率百分比）；
-2. **本次实际有效总耗时与分阶段耗时**：严格扣除人工审阅与等待时间，清晰列出初始化、主引擎识别、显存切换、异源校验、样页审阅与全书构建质检各阶段耗时；
-3. **Token 消耗统计（换算「亿」单位）**：基于真实日志汇报本次扫描任务 Agent 侧的输入/输出/缓存读取 Token 消耗及换算后的「亿」计数单位，以及本机 OCR 引擎的推理 Token 汇总（零云端 OCR API 费用）；
-4. **按需询问 DOCX 与网页/知识库导出**：收工末尾询问用户是否需要补充生成 `.docx` 或在 `07_网页与知识库准备/<book-slug>/` 导出框架无关的通用数据包（详见[web-export-spec.md](./web-export-spec.md)）。
+1. **成品与哈希核验**：列出 `05_最终交付/` 的 PDF + 纯净 Markdown、文件规模、渲染与几何门禁实测指标及校验徽章；
+2. **本次实际有效总耗时与分阶段耗时**：严格扣除人工审阅与等待时间，列出初始化、主引擎识别、显存切换、异源校验、样页审阅与全书构建质检各阶段；
+3. **Token 消耗统计（换算「亿」单位）**：基于真实日志汇报 Agent 输入/输出/缓存读取 Token，以及本机 OCR 引擎推理 Token 汇总（零云端 OCR API 费用）；
+4. **按需询问 `07_` 或 Word**：收工末尾询问是否需要 `07_网页与知识库准备/<book-slug>/` 或 Word（`.docx`）；未获需求前不预建 `07_`。
+
+若用户需要网页/知识库数据，生成 `07_`：`manifest.json`、带 YAML Frontmatter 与页码锚点的 `full.md`、带 `prev`/`next` 与 `../image/` 的 `chapters/*.md`、完整 `structured_content.json`（或 `<book-slug>.json`，保存完整正文/题目/选项/答案/解析）、有图时的全 ASCII 小写 `image/` 与可选 `search_index.json`（详见[web-export-spec.md](./web-export-spec.md)）。
+
+若用户提出需要 Word，**必须**先明确告知“需要先生成 `07_`，`07_` 完成后立即启动 `.docx` 构建”，再先生成完整 `07_`；Word 仅消费 `07_` 的章节化纯净 Markdown、完整结构化 JSON 与 `image/`，生成物留在 `07_网页与知识库准备/<book-slug>/<项目名>.docx` 下游位置，绝不从打印编译源或样页直接生成。下游 Word 执行纯 Python XML 静态全检（`literal_dollar == 0`、`literal_frac == 0`、`empty_omml_slots == 0`、`raw_callout_tags == 0`、孤立运算符与插图媒体完整）与 **Microsoft Word COM → WPS COM → LibreOffice Headless** 静默渲染复测（`inverted_qmark == 0`、`literal_dollar == 0`）；无已安装渲染器记 `degraded`，已安装引擎全部失败记 `fail`，未执行记 `not_run`，借用/未知 COM 实例不得隐藏或退出；`07_` 无插图时不留空 `image/`。
 
 ---
 
@@ -198,5 +205,6 @@ flowchart TD
 - [ ] 样页已先于全量识别与疑点核对交付，并获得用户「通过审批」
 - [ ] `01_工程/02_全书/` 已开启落盘机械拦截与防复读重试；B1 校验仅狙击风险/抽检页
 - [ ] 原件自身疑点已统一登记于 `06_归档QA/source_defects.json`，未混入常规 OCR 修补
-- [ ] `05_最终交付/` 默认三格式（或按配置含 `.docx`）通过 PDF/HTML/表格几何质检门禁，零 `*.html` 泄漏（打印中间层在 `01_工程/byproducts/`），全项目零 `03_云端*`、零 `assets/`、零本机绝对路径硬编码
+- [ ] `05_最终交付/` 仅含打印 PDF（及适用拼版）、一份纯净完整 Markdown+image、`delivery_manifest.json` 与 `SHA256SUMS.txt`，无骨架 JSON、打印编译 Markdown、`*.html` 或 `.docx`，并满足 PDF/HTML/表格几何与纯净 Markdown 门禁
+- [ ] 全项目零 `03_云端*`、零 `assets/`、零本机绝对路径硬编码；如请求 Word，已先强制告知 `07_` 前置并由完整 `07_` 下游构建及验收
 - [ ] 收工报告完整包含有效总耗时及分阶段耗时、Agent 与本地 OCR Token 消耗（含亿单位），且不含云端额度项
