@@ -3,7 +3,7 @@
 
 Validates a scan-doc-reflow project directory against references/folder-spec.md
 (4-format delivery: PDF, DOCX, JSON, Markdown+image; print HTML strictly kept in
-`01_工程/byproducts/`; optional opt-in `07_网页与知识库准备/<book-slug>/` bundle)
+`01_工程/byproducts/`; optional opt-in flat `07_网页与知识库准备/` (`md/` + `json/`) bundle)
 and returns exit code 0 (PASS) or 1 (FAIL) with actionable fix hints.
 """
 from __future__ import annotations
@@ -89,46 +89,139 @@ def verify_sha256sums(sums_file: Path, *, full_coverage: bool | None = None) -> 
     return errs
 
 
-def validate_web_ready_dir(web_root: Path, project_root: Path) -> list[str]:
-    """Validate optional opt-in `07_网页与知识库准备/<book-slug>/` bundles."""
-    errs: list[str] = []
-    slug_dirs = [p for p in web_root.iterdir() if p.is_dir()]
-    if not slug_dirs:
-        errs.append("07_网页与知识库准备 exists but contains no <book-slug>/ bundle directory")
-        return errs
-    for sd in slug_dirs:
-        rel = sd.relative_to(project_root).as_posix()
-        if not ASCII_SLUG_RE.match(sd.name):
-            errs.append(f"Web bundle slug must be pure ASCII lowercase/hyphens: {rel}")
-        for req in ("manifest.json", "full.md"):
-            if not (sd / req).is_file():
-                errs.append(f"Missing required web bundle file: {rel}/{req}")
-        ch_dir = sd / "chapters"
-        if not ch_dir.is_dir() or not list(ch_dir.glob("*.md")):
-            errs.append(f"Missing chapter Markdown slices in: {rel}/chapters/")
-        img_dir = sd / "image"
-        if img_dir.resolve() != sd.resolve() / "image":
-            errs.append(f"Web image directory must stay inside the bundle (no directory aliases): {rel}/image")
+def _find_web_bundle_roots(web_root: Path) -> list[Path]:
+    """Locate bundle roots: a flat single book at the root, else `--subdir` collections."""
+    if (web_root / "md").is_dir() or (web_root / "json").is_dir():
+        return [web_root]
+    roots: list[Path] = []
+    for sub in sorted((p for p in web_root.iterdir() if p.is_dir()), key=lambda p: p.name):
+        if (sub / "md").is_dir() or (sub / "json").is_dir():
+            roots.append(sub)
+    return roots
+
+
+def audit_web_ready_dir(web_root: Path, project_root: Path) -> dict:
+    """Audit optional opt-in `07_网页与知识库准备/` bundles (flat or `--subdir`).
+
+    Strict problems (missing required artifacts, unreachable image references,
+    manifest path drift, page_count drift, style leaks) go to `errors`; advisory
+    findings (orphan images, missing downstream_docx record) go to `warnings`.
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+    if not web_root.is_dir():
+        return {"errors": [f"07_网页与知识库准备 is not a directory: {web_root}"], "warnings": [], "bundle_roots": []}
+    roots = _find_web_bundle_roots(web_root)
+    if not roots:
+        errors.append("07_网页与知识库准备 exists but contains no md/ + json/ bundle "
+                      "(expected md/chapters/*.md and json/manifest.json)")
+        return {"errors": errors, "warnings": warnings, "bundle_roots": []}
+
+    baseline_page_count = None
+    pm_path = project_root / "01_工程" / "00_共享" / "project_manifest.json"
+    if pm_path.is_file():
+        try:
+            baseline_page_count = json.loads(read_utf8(pm_path)).get("book", {}).get("page_count")
+        except (OSError, ValueError):
+            baseline_page_count = None
+
+    def label(path: Path) -> str:
+        try:
+            return path.relative_to(project_root).as_posix()
+        except ValueError:
+            return path.name
+
+    for root in roots:
+        rel = label(root) if root != web_root else "07_网页与知识库准备"
+        md_dir, json_dir = root / "md", root / "json"
+        chapters_dir, img_dir = md_dir / "chapters", md_dir / "image"
+        for req in (json_dir / "manifest.json", json_dir / "structured_content.json"):
+            if not req.is_file():
+                errors.append(f"Missing required web bundle file: {rel}/json/{req.name}")
+        if not chapters_dir.is_dir() or not list(chapters_dir.glob("*.md")):
+            errors.append(f"Missing chapter Markdown slices in: {rel}/md/chapters/")
+        if img_dir.is_symlink():
+            errors.append(f"Web image directory must stay inside the bundle (no aliases): {rel}/md/image")
         if img_dir.is_dir():
             for af in img_dir.iterdir():
                 if af.is_file() and not ASCII_ASSET_RE.match(af.name):
-                    errs.append(f"Non-ASCII or invalid web asset filename: {rel}/image/{af.name}")
-        for md_file in [sd / "full.md", *ch_dir.glob("*.md")]:
-            if not md_file.is_file():
-                continue
+                    errors.append(f"Non-ASCII or invalid web asset filename: {rel}/md/image/{af.name}")
+
+        referenced: set[str] = set()
+        for md_file in sorted(chapters_dir.glob("*.md")):
             try:
                 for ref in markdown_images(read_utf8(md_file)):
                     try:
-                        resolve_image_reference(md_file, ref.target, img_dir)
+                        referenced.add(resolve_image_reference(md_file, ref.target, img_dir).name)
                     except ValueError as exc:
-                        errs.append(f"{md_file.relative_to(project_root).as_posix()}: {exc}")
+                        errors.append(f"{label(md_file)}: {exc}")
             except (ValueError, UnicodeError) as exc:
-                errs.append(f"Invalid Markdown image references in {md_file.relative_to(project_root).as_posix()}: {exc}")
+                errors.append(f"Invalid Markdown image references in {label(md_file)}: {exc}")
+        if img_dir.is_dir():
+            for af in sorted(img_dir.iterdir()):
+                if af.is_file() and af.name not in referenced:
+                    warnings.append(f"Unreferenced (orphan) image in {rel}/md/image: {af.name}")
+
         # Enforce framework-agnostic / style-free boundary
-        for stray in sd.rglob("*"):
+        for stray in root.rglob("*"):
             if stray.is_file() and stray.suffix.lower() in (".html", ".htm", ".css"):
-                errs.append(f"Style/HTML file not allowed in style-free web bundle: {stray.relative_to(project_root).as_posix()}")
-    return errs
+                errors.append(f"Style/HTML file not allowed in style-free web bundle: {label(stray)}")
+
+        manifest_path = json_dir / "manifest.json"
+        if manifest_path.is_file():
+            try:
+                manifest = json.loads(read_utf8(manifest_path))
+            except (OSError, ValueError) as exc:
+                errors.append(f"Invalid manifest.json in {rel}: {exc}")
+                continue
+            if not isinstance(manifest, dict):
+                errors.append(f"manifest.json in {rel} must be an object")
+                continue
+            files = manifest.get("files") if isinstance(manifest.get("files"), dict) else {}
+
+            def check_ref(key: str, want_dir: bool) -> None:
+                ref = files.get(key)
+                if ref is None:
+                    return
+                if not isinstance(ref, str) or not ref:
+                    errors.append(f"manifest.files.{key} invalid in {rel}: {ref!r}")
+                    return
+                target = (json_dir / ref).resolve()
+                if not target.is_relative_to(root.resolve()):
+                    errors.append(f"manifest.files.{key} escapes bundle in {rel}: {ref}")
+                elif want_dir and not target.is_dir():
+                    errors.append(f"manifest.files.{key} missing directory in {rel}: {ref}")
+                elif not want_dir and not target.is_file():
+                    errors.append(f"manifest.files.{key} missing file in {rel}: {ref}")
+
+            check_ref("chapters_dir", True)
+            check_ref("image_dir", True)
+            check_ref("structured_content", False)
+            check_ref("search_index", False)
+
+            book = manifest.get("book") if isinstance(manifest.get("book"), dict) else {}
+            manifest_page_count = book.get("page_count")
+            if baseline_page_count is not None and manifest_page_count is not None and manifest_page_count != baseline_page_count:
+                errors.append(
+                    f"manifest page_count drift in {rel}: {manifest_page_count} != project_manifest {baseline_page_count}")
+            sc_path = json_dir / "structured_content.json"
+            if sc_path.is_file():
+                try:
+                    sc = json.loads(read_utf8(sc_path))
+                    sc_page_count = (sc.get("book") or {}).get("page_count")
+                    if manifest_page_count is not None and sc_page_count is not None and sc_page_count != manifest_page_count:
+                        errors.append(
+                            f"structured_content page_count ({sc_page_count}) != manifest ({manifest_page_count}) in {rel}")
+                except (OSError, ValueError):
+                    pass
+            if "downstream_docx" not in manifest:
+                warnings.append(f"manifest.json in {rel} missing downstream_docx record (canonical 05_最终交付/<book>.docx)")
+    return {"errors": errors, "warnings": warnings, "bundle_roots": [label(r) for r in roots]}
+
+
+def validate_web_ready_dir(web_root: Path, project_root: Path) -> list[str]:
+    """Strict validation of `07_网页与知识库准备/` bundles; returns error strings only."""
+    return audit_web_ready_dir(web_root, project_root)["errors"]
 
 
 QA_STATUSES = {"pass", "warn", "fail", "degraded", "not_run", "unknown"}
@@ -390,7 +483,9 @@ def main() -> int:
     # 7. Optional opt-in 07_网页与知识库准备/ validation (only if user opted in)
     web_root = root / "07_网页与知识库准备"
     if web_root.is_dir():
-        errors.extend(validate_web_ready_dir(web_root, root))
+        web_audit = audit_web_ready_dir(web_root, root)
+        errors.extend(web_audit["errors"])
+        warnings.extend(web_audit["warnings"])
 
     status = "PASS" if not errors else "FAIL"
     print(json.dumps({

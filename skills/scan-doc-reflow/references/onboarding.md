@@ -4,8 +4,8 @@
 
 - **阅读打印 PDF**（可含拼版打印页；带单调层级书签、平滑实心填空横线与清晰公式排版）
 - **纯净完整 Markdown 包**（`markdown-with-picture/<项目名>.md` + `image/`；标准 CommonMark/GFM、普通 `$` 数学定界符、干净正文/表格/Callout，零 HTML/CSS/SVG 打印包装杂质）
-- **按需 `07_网页与知识库准备/<book-slug>/`**（框架无关、零样式的 `manifest.json`、`full.md`、章节 Markdown、完整 `structured_content.json`、有图时的全 ASCII 小写 `image/`；也是 Word 的唯一上游）
-- **可编辑 Word（`.docx`）**（仅在用户请求后，先生成 `07_`，再从 07 的纯净章节 Markdown + 完整结构化 JSON + 图片下游构建，生成物留在 `07_网页与知识库准备/<book-slug>/<项目名>.docx`）
+- **按需 `07_网页与知识库准备/`**（框架无关、零样式；单书扁平按类型分为 `md/chapters`+`md/image` 与 `json/manifest`+`json/structured_content`+可选 `json/search_index`，无 `full.md`；也是 Word 的唯一上游）
+- **可编辑 Word（`.docx`）**（仅在用户请求后，先生成 `07_`，再从 07 的章节 Markdown + `structured_content.json` + 图片下游构建，成品落盘 `05_最终交付/<项目名>.docx`）
 
 > **Word（`.docx`）强制提示规则**：只要用户提出需要 Word（`.docx`），Agent **必须**先明确告知用户：请求 `.docx` 需要先生成 `07_网页与知识库准备/`，且 `07_` 完成后会立即启动 `.docx` 构建。所有其他 `.docx` 生成路线均已移除。
 
@@ -26,7 +26,7 @@ flowchart LR
     Check --> Out["⑥ 交付 PDF + 纯净完整 Markdown"]
     Out --> Ask{"需要 07 数据包或 Word？"}
     Ask -->|"否"| Report(["收工汇报：成品、耗时与 Token"])
-    Ask -->|"网页/知识库"| Export07["生成 07_网页与知识库准备/book-slug/"]
+    Ask -->|"网页/知识库"| Export07["生成 07_网页与知识库准备/（md/ + json/，无 full.md）"]
     Ask -->|"Word（先强制告知）"| Export07
     Export07 -->|"仅网页/知识库"| Report
     Export07 -->|"用户要求 Word"| Word["仅从 07 章节 MD + 完整结构化 JSON + 图片构建 DOCX"]

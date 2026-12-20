@@ -16,12 +16,14 @@ artifacts:
 - `05_最终交付/` contains only print-ready PDF(s), one clean style-free complete
   `markdown-with-picture/<book>.md` + `image/`, `delivery_manifest.json`, and
   `SHA256SUMS.txt`.
-- `07_网页与知识库准备/<book-slug>/` contains `manifest.json`, `full.md`,
-  chapter/unit-split `chapters/*.md`, complete `structured_content.json` (or
-  `<book-slug>.json`, with the chosen path recorded in `manifest.files`),
-  all-ASCII lowercase `image/` when figures exist, and optional
-  `search_index.json`. It is the sole upstream source for requested Word
-  generation.
+- `07_网页与知识库准备/` uses a flat, type-grouped layout for a single book (or
+  an optional `--subdir <slug>/` for collections): `md/chapters/*.md`,
+  `md/image/` (all-ASCII lowercase when figures exist), `json/manifest.json`,
+  `json/structured_content.json`, and optional `json/search_index.json`.
+  `full.md` is never emitted. `manifest.json.files` points to `../md/chapters`,
+  `../md/image`, `structured_content.json`, and `search_index.json`, and records
+  `downstream_docx` at `05_最终交付/<book>.docx`. It is the sole upstream source
+  for requested Word generation.
 
 Current repository scripts are the pre-migration baseline for parts of this
 contract, and these facts are retained here so documentation never overclaims
@@ -39,11 +41,11 @@ implemented behavior:
   At the rule/contract level, those direct print-source DOCX flags and the
   parallel `build_deliverables.py` DOCX export are **deprecated** in favor of
   downstream `07_` generation.
-- `export_web_ready.py` currently emits `manifest.json`, `full.md`, `chapters/`,
-  `image/`, and optional `search_index.json`, but does not yet emit the complete
-  `structured_content.json` or run a downstream Word build. Emitting the
-  complete structured content and consuming it for Word are implementation
-  follow-up items; they are not satisfied by copying the lightweight skeleton.
+- `export_web_ready.py` now emits the flat `md/chapters/`, `md/image/`,
+  `json/manifest.json`, `json/structured_content.json`, and optional
+  `json/search_index.json` (no `full.md`). It does not yet run a downstream Word
+  build; consuming `07_` for Word remains a follow-up item and is not satisfied
+  by copying the lightweight skeleton.
 - Clean-deliverable extraction, relocation of skeleton JSON to `01_工程/`, and
   updates to packaging/validation for the PDF + clean Markdown delivery set are
   likewise code follow-up items tracked against the 1.3.0 contract.
@@ -117,11 +119,11 @@ Office behavior still depends on the local renderer.
 python -B skills/scan-doc-reflow/scripts/audit_deliverables.py --md project/05_最终交付/markdown-with-picture/Notes.md --pdf project/05_最终交付/Notes.pdf --html project/01_工程/byproducts/print_stage.html --out project/06_归档QA/content_audit.json
 ```
 
-When the user requested downstream Word, audit that artifact from its `07_`
-output location separately:
+When the user requested downstream Word, audit that artifact from its final
+`05_最终交付/` location separately (the docx is still built only from `07_`):
 
 ```powershell
-python -B skills/scan-doc-reflow/scripts/audit_deliverables.py --md project/07_网页与知识库准备/notes/full.md --docx project/07_网页与知识库准备/notes/Notes.docx --out project/06_归档QA/word_content_audit.json
+python -B skills/scan-doc-reflow/scripts/audit_deliverables.py --md project/05_最终交付/markdown-with-picture/Notes.md --docx project/05_最终交付/Notes.docx --out project/06_归档QA/word_content_audit.json
 ```
 
 Add `--profile question-bank` (legacy alias: `exercise`) or `--check-numbering` to opt into `NN.` continuity and

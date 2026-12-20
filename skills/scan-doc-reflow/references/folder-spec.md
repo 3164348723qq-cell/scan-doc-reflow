@@ -146,7 +146,7 @@
 
 > **数据职责分离**：`00_共享/book_map.json` 负责记录全书静态页面结构，`01_切页预处理/page_manifest.jsonl` 负责记录逐页动态处理状态，二者不得混为同一个文件。
 
-> **编译稿、交付稿、完整结构化数据三分法**：`01_工程/.../05_排版构建/*.md` 是可与 HTML/CSS/SVG 耦合的打印编译源，同目录 `<项目名>.json` 只是轻量标题/元数据/`build_binding` 骨架；`02_样页审阅/` 与 `05_最终交付/` 的 `markdown-with-picture/<项目名>.md` 是零打印包装杂质的完整可读交付稿；`07_` 的 `structured_content.json`（或 `<book-slug>.json`）则是完整正文、练习、选项、答案与解析数据，三者不得互相冒充。
+> **编译稿、交付稿、完整结构化数据三分法**：`01_工程/.../05_排版构建/*.md` 是可与 HTML/CSS/SVG 耦合的打印编译源，同目录 `<项目名>.json` 只是轻量标题/元数据/`build_binding` 骨架；`02_样页审阅/` 与 `05_最终交付/` 的 `markdown-with-picture/<项目名>.md` 是零打印包装杂质的完整可读交付稿；`07_` 的 `json/structured_content.json` 则是完整正文、练习、选项、答案与解析数据，三者不得互相冒充。
 
 ### 5.2 不同路线的阶段目录命名
 
@@ -163,7 +163,7 @@
 
 ## 6. 文件命名与多格式存放规则
 
-1. **`02_样页审阅/` 与 `05_最终交付/` 的纯净交付布局**：打印 PDF（含适用拼版 PDF）直接平铺在目录外层；**禁止**建立 `pdf/`、`docx/`、`html/`、`json/` 等单文件包装子目录。这两个目录均不得出现轻量骨架 `<项目名>.json`、HTML/CSS/SVG 耦合打印编译 Markdown、`.html` 或 `.docx`。
+1. **`02_样页审阅/` 与 `05_最终交付/` 的纯净交付布局**：打印 PDF（含适用拼版 PDF）直接平铺在目录外层；**禁止**建立 `pdf/`、`docx/`、`html/`、`json/` 等单文件包装子目录。`02_样页审阅/` 不得出现轻量骨架 `<项目名>.json`、HTML/CSS/SVG 耦合打印编译 Markdown、`.html` 或 `.docx`；`05_最终交付/` 同样不得出现这些工程物，仅当用户请求 Word 时允许文件名 `<项目名>.docx`（仍从 `07_` 下游构建）。
 2. **统一使用 `<项目名>`**：正式 PDF 与纯净 Markdown 主文件名使用 `<项目名>`（如 `<项目名>.pdf`、`markdown-with-picture/<项目名>.md`），不自行附加版本号或“最终版”字样；拼版打印 PDF 可用清晰功能后缀（如 `_A3双面打印.pdf`）。
 3. **交付版 Markdown 与图片目录唯一标准**：`02_样页审阅/` 与 `05_最终交付/` 仅放一份纯净、面向人的完整 Markdown 及其图片：
 
@@ -307,21 +307,21 @@ markdown-with-picture/
 
 ## 11.5 `07_网页与知识库准备/`（交付后按需；Word 必需前置）
 
-仅在用户明确需要网页/知识库数据，或提出需要 Word（`.docx`）时建立此目录（默认**不预建**）。它是**框架无关、零样式**的数据源与**唯一 Word 上游**：
+仅在用户明确需要网页/知识库数据，或提出需要 Word（`.docx`）时建立此目录（默认**不预建**）。它是**框架无关、零样式**的数据源与**唯一 Word 上游**。1.4.0 起单本书扁平按类型分组（去掉多余 `<book-slug>/` 包裹层，多本书用 `--subdir <slug>/`），**不再生成 `full.md`**：
 
 ```text
 07_网页与知识库准备/
-└─ <book-slug>/
-   ├─ manifest.json                   # 图书元数据、TOC、资产索引与 files 路径
-   ├─ full.md                         # 完整纯净 Markdown + YAML Frontmatter + 页码锚点
-   ├─ chapters/*.md                   # 章节/单元切分，含 prev/next 与 ../image/ 链接
-   ├─ structured_content.json         # 规范名；或等价别名 <book-slug>.json，路径记入 manifest.files
-   ├─ image/                          # 有图时必需，全 ASCII 小写；无图时不留空目录
-   └─ search_index.json               # 可选
+├─ md/
+│  ├─ chapters/*.md                # 唯一章节化 Markdown，含 prev/next 与 ../image/ 链接
+│  └─ image/                       # 有图时必需，全 ASCII 小写（封面等前置图不得漏迁）；无图不留空目录
+└─ json/
+   ├─ manifest.json                # 图书元数据、TOC、资产索引、files 路径与 downstream_docx
+   ├─ structured_content.json      # 完整结构化数据（规范名）
+   └─ search_index.json            # 可选（--include-search-index）
 ```
 
-- `structured_content.json` / `<book-slug>.json` 保存完整结构化章节正文、练习/题目、选项、答案与解析（存在时），并绑定页面锚点/图片引用；单次导出二者择一，实际相对路径必须写入 `manifest.json -> files`，且它不是 `01_工程/` 的轻量标题/元数据骨架。
-- Word 请求强制流程：先向用户说明必须先生成 `07_`，`07_` 完成后立即启动 `.docx` 构建；仅消费 `07_` 的章节化纯净 Markdown、完整结构化 JSON 与 `image/`，输出下游 Word（如 `07_网页与知识库准备/<book-slug>/<项目名>.docx`）并执行 4 级 Word QA。不得从 `01_工程/` 打印编译源、`02_样页审阅/` 或默认 PDF 构建生成 `.docx`。
+- `json/structured_content.json` 保存完整结构化章节正文、练习/题目、选项、答案与解析（存在时），并绑定页面锚点/图片引用；它不是 `01_工程/` 的轻量标题/元数据骨架。`json/manifest.json.files` 必须指向 `../md/chapters`、`../md/image`、`structured_content.json`、`search_index.json`，顶层 `downstream_docx` 记录 Word 成品目标 `05_最终交付/<项目名>.docx`。
+- Word 请求强制流程：先向用户说明必须先生成 `07_`，`07_` 完成后立即启动 `.docx` 构建；仅消费 `07_` 的 `md/chapters/*.md`、`json/structured_content.json` 与 `md/image/`，成品落盘 `05_最终交付/<项目名>.docx` 并执行 4 级 Word QA。不得从 `01_工程/` 打印编译源、`02_样页审阅/` 或默认 PDF 构建生成 `.docx`。
 - 详细 Frontmatter、Callout、公式边界、全 ASCII 图名与当前脚本迁移说明见[web-export-spec.md](./web-export-spec.md)。
 
 ---
@@ -341,9 +341,9 @@ markdown-with-picture/
 
 - [ ] `02_样页审阅/` 已在全量识别前按约 10%（或用户指定范围）交付样页 PDF + 纯净可读样页 Markdown+图片并完成审批记录（或已如实登记跳过授权），历史改版已妥善归档至 `改版记录/`；其中无 `.docx`、骨架 JSON、编译 Markdown 或打印 HTML
 - [ ] `04_原书疑点核对/` 在全书初稿后一次性生成并与 `06_归档QA/source_defects.json` 状态一致，未混入常规 OCR 错识修补
-- [ ] `05_最终交付/` 仅包含打印 PDF（及适用拼版 PDF）、一份 `markdown-with-picture/<项目名>.md` + `image/`、`delivery_manifest.json` 与 `SHA256SUMS.txt`；无骨架 `<项目名>.json`、打印编译 Markdown、`*.html`、`.docx` 或包装子目录
+- [ ] `05_最终交付/` 仅包含打印 PDF（及适用拼版 PDF）、一份 `markdown-with-picture/<项目名>.md` + `image/`、`delivery_manifest.json` 与 `SHA256SUMS.txt`；无骨架 `<项目名>.json`、打印编译 Markdown、`*.html` 或包装子目录（仅当用户请求 Word 时额外允许 `<项目名>.docx`，仍从 `07_` 下游构建）
 - [ ] 交付 Markdown 采用标准 CommonMark/GFM、普通 `$` 数学定界符、干净正文/表格/Callout，零 HTML/CSS/SVG 打印包装杂质；图片均在 `markdown-with-picture/image/` 且引用无缺失
-- [ ] 如用户请求 Word：已先明确告知必须先生成 `07_` 并在其完成后立即构建 `.docx`；`07_网页与知识库准备/<book-slug>/` 具齐 `manifest.json`、`full.md`、`chapters/*.md`、完整 `structured_content.json`（或 `<book-slug>.json`）、有图时的全 ASCII 小写 `image/`，且 `.docx` 仅从 `07_` 的纯净章节 MD + 完整结构化 JSON + 图片生成并留有 Word QA
+- [ ] 如用户请求 Word：已先明确告知必须先生成 `07_` 并在其完成后立即构建 `.docx`；`07_网页与知识库准备/`（单书扁平或 `--subdir`）具齐 `md/chapters/*.md`、`json/manifest.json`、`json/structured_content.json`、有图时的全 ASCII 小写 `md/image/`（无 `full.md`），且 `.docx` 仅从 `07_` 的章节 MD + `structured_content.json` + 图片生成、落盘 `05_最终交付/<项目名>.docx` 并留有 Word QA
 - [ ] `06_归档QA/` 汇总文件齐全、可解析，且交付标注与实际校验模式一致（单引擎或低配降级已如实标为「未经异源校验」）
 - [ ] 收工汇报已列出有效总耗时与分阶段耗时、Agent Token 消耗（亿单位），以及云端额度消耗与剩余（仅云端 A 路线；纯本地 B 路线不出现云端额度项）
 - [ ] 全项目及项目外部零残留 `assets/`、`json/` 包装目录、`_preview/`、`_tools/` 及未替换的 `<项目名>` 占位符；`01_工程/` 外零轻量骨架 JSON、打印编译 Markdown 或打印 HTML 泄漏

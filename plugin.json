@@ -1,8 +1,8 @@
 {
   "name": "scan-doc-reflow",
   "displayName": "Scan Doc Reflow (扫描文档与笔记纯净重排)",
-  "version": "1.3.0",
-  "description": "Reflow scanned PDFs, textbooks, papers, and handwritten note images into print-ready PDF plus one clean, style-free readable Markdown+image package by default via Cloud Route A or Local-OCR Route B. A framework-agnostic 07_网页与知识库准备 data package supports web/knowledge-base use and is the sole downstream source for editable OMML Word (.docx); requesting .docx requires notifying the user that 07 must be generated first, then immediately building Word from its chapter-split Markdown, complete structured JSON, and images.",
+  "version": "1.4.0",
+  "description": "Reflow scanned PDFs, textbooks, papers, and handwritten note images into print-ready PDF plus one clean, style-free readable Markdown+image package by default via Cloud Route A or Local-OCR Route B. A framework-agnostic 07_网页与知识库准备 data package (flat md/chapters + md/image + json/manifest + json/structured_content, no full.md) supports web/knowledge-base use and is the sole downstream source for editable OMML Word (.docx); requesting .docx requires notifying the user that 07 must be generated first, then immediately building Word from its chapter Markdown, structured_content.json, and images into 05_最终交付/<book>.docx.",
   "author": {
     "name": "3164348723qq-cell",
     "url": "https://github.com/3164348723qq-cell"

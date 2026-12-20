@@ -60,6 +60,61 @@ def footnote_bodies(markdown: str) -> list[str]:
             if not any(a <= m.start() < b for a, b in code_ranges)]
 
 
+# Naked (backslash-free) LaTeX command residue that survives OCR/font cleanup and
+# slips past `\...`/`$` checks: e.g. `water mathbfvapour`, `vtextsubscript...`,
+# `frac12`, `cdot s cdot s`. Each pattern requires no preceding backslash so real
+# `\mathbf`/`\frac` inside math (already masked) are not double-reported.
+_NAKED_LATEX_PATTERNS = [
+    ("mathbf", re.compile(r"(?<!\\)mathbf")),
+    ("textbf", re.compile(r"(?<!\\)textbf")),
+    ("textit", re.compile(r"(?<!\\)textit")),
+    ("textrm", re.compile(r"(?<!\\)textrm")),
+    ("textsubscript", re.compile(r"(?<!\\)textsubscript")),
+    ("textsuperscript", re.compile(r"(?<!\\)textsuperscript")),
+    ("mathrm", re.compile(r"(?<!\\)mathrm")),
+    ("frac", re.compile(r"(?<!\\)frac\d{1,2}")),
+    ("cdot", re.compile(r"(?<!ane)(?<!\\)cdot")),
+]
+_NAKED_ARROW_RE = re.compile(r"(?<![A-Za-z\\])arrow(?![A-Za-z])")
+_CJK_OR_BRACKET_RE = re.compile(r"[\u3400-\u9fff\u3000-\u303f（）()【】\[\]{}<>《》「」『』，、,。]")
+
+
+def scan_latex_residue(text: str, *, masked: bool = True) -> list[dict]:
+    """Report backslash-free LaTeX command residue (e.g. `mathbfvapour`, `frac12`).
+
+    `arrow` is only flagged when it sits next to CJK text or brackets/commas so
+    ordinary English prose ("draw an arrow") is not misread as a residue token.
+    """
+    scan = mask_code_and_math(text) if masked else text
+    hits: list[dict] = []
+
+    def record(pos: int, token: str, kind: str) -> None:
+        line_start = text.rfind("\n", 0, pos) + 1
+        line_end = text.find("\n", pos)
+        hits.append({
+            "line": text.count("\n", 0, pos) + 1,
+            "token": token,
+            "kind": kind,
+            "issue": "naked_latex_residue",
+            "excerpt": text[line_start: line_end if line_end >= 0 else len(text)][:120],
+        })
+
+    for kind, pattern in _NAKED_LATEX_PATTERNS:
+        for match in pattern.finditer(scan):
+            record(match.start(), match.group(), kind)
+    for match in _NAKED_ARROW_RE.finditer(scan):
+        window = scan[max(0, match.start() - 4): match.end() + 4]
+        if _CJK_OR_BRACKET_RE.search(window):
+            record(match.start(), match.group(), "arrow")
+    hits.sort(key=lambda hit: (hit["line"], hit["token"]))
+    return hits
+
+
+def _latex_residue_check(reference_md: str) -> dict:
+    hits = scan_latex_residue(reference_md)
+    return {"status": "fail" if hits else "pass", "count": len(hits), "hits": hits}
+
+
 class _HTMLTables(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -728,7 +783,7 @@ def audit_deliverables(md: Path, *, pdf: Path | None = None, docx: Path | None =
                        text: Path | None = None, html: Path | None = None,
                        profile: str = "default", check_numbering: bool = False,
                        binding_base: Path | None = None, check_duplicate_captions: bool = False,
-                       figure_metadata=None) -> dict:
+                       figure_metadata=None, layout: str = "single-column") -> dict:
     reference = strip_frontmatter(read_utf8(md))
     units, expected_tables = markdown_content(reference)
     base = binding_base or md.parent
@@ -740,6 +795,7 @@ def audit_deliverables(md: Path, *, pdf: Path | None = None, docx: Path | None =
         **({"text": text} if text else {}),
     }
     report = {"schema_version": "1.1", "generated_at": now_iso(), "profile": profile,
+              "layout": layout,
               "inputs": {name: {"path": Path(os.path.relpath(path.resolve(), base.resolve())).as_posix(), "sha256": sha256_file(path),
                                   "bytes": path.stat().st_size} for name, path in inputs.items()}, "checks": {}}
     checks = report["checks"]
@@ -774,6 +830,17 @@ def audit_deliverables(md: Path, *, pdf: Path | None = None, docx: Path | None =
             checks[name + "_structure"] = audit_structure(reference, stream)
     if not (profile in {"exercise", "question-bank"} or check_numbering):
         checks["structure"] = {"status": "not_run", "note": "Opt in with --profile question-bank (legacy: exercise) or --check-numbering."}
+    checks["latex_residue"] = _latex_residue_check(reference)
+    # Dual-column vocabulary books / card layouts cannot be compared by a single
+    # linear text stream or per-table DOM. In those opt-in modes the structural
+    # checks are advisory (visually verifiable) instead of hard failures; the
+    # default single-column mode keeps them blocking.
+    if layout != "single-column":
+        structural_names = {"html_tables", "pdf_tables", "docx_tables"}
+        for name, check in checks.items():
+            if check.get("status") == "fail" and (name.endswith("_prose") or name.endswith("_tables") or name in structural_names):
+                check["status"] = "warn"
+                check.setdefault("note", "multi-column/card layout: linear/structural comparison is advisory; verify the rendered output visually.")
     measured = [c["status"] for name, c in checks.items() if name != "structure"]
     report["status"] = "fail" if "fail" in measured else "degraded" if not measured or "not_run" in measured else "warn" if "warn" in measured else "pass"
     return report
@@ -790,6 +857,8 @@ def main() -> int:
     parser.add_argument("--check-numbering", action="store_true")
     parser.add_argument("--check-duplicate-captions", action="store_true")
     parser.add_argument("--figure-meta-json", type=Path)
+    parser.add_argument("--layout", choices=("single-column", "multi-column", "card"), default="single-column",
+                        help="Set multi-column/card for vocabulary books and card layouts: structural coverage/table checks report warn (verify visually) instead of hard fail.")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     if not (args.pdf or args.docx or args.text):
@@ -800,6 +869,7 @@ def main() -> int:
                                 profile=args.profile, check_numbering=args.check_numbering,
                                 check_duplicate_captions=args.check_duplicate_captions,
                                 figure_metadata=json.loads(read_utf8(args.figure_meta_json)) if args.figure_meta_json else None,
+                                layout=args.layout,
                                 binding_base=args.out.resolve().parent if args.out else args.md.resolve().parent)
     serialized = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     if args.out:

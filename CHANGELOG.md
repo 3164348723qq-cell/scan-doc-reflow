@@ -2,6 +2,24 @@
 
 All notable changes to `scan-doc-reflow` are documented in this file.
 
+## [1.4.0] - 2026-12-20
+
+### `07_` De-duplication & `.docx` Relocation (from 442-page full-book reflow)
+- Reorganized `07_网页与知识库准备/` into a flat, type-grouped layout for a single book — `md/chapters/*.md` (only chapter-split Markdown, images via `../image/...`) + `md/image/` (all-ASCII lowercase, front-matter covers included) + `json/manifest.json` + `json/structured_content.json` + `json/search_index.json` — dropping the redundant `<book-slug>/` wrapper. Multi-book collections can opt into `--subdir <slug>/`.
+- Removed `full.md` entirely (no generation, no opt-in). The only whole-book readable Markdown is `05_最终交付/markdown-with-picture/<项目名>.md`; chapter/knowledge-base and Word builds consume `07_/md/chapters/*.md` + `07_/json/structured_content.json` + `07_/md/image/`.
+- Moved the `.docx` deliverable to `05_最终交付/<项目名>.docx` (still built strictly downstream from `07_`, with the mandatory "generate 07_ first" notice preserved). `json/manifest.json` now records a top-level `downstream_docx` target and points `files.chapters_dir`/`image_dir`/`structured_content`/`search_index` at the new flat paths.
+- `export_web_ready.py` now emits the flat `md/` + `json/` bundle (with generated `structured_content.json`, no `full.md`) and retires legacy top-level bundle entries on upgrade; `validate_project.py` (`audit_web_ready_dir`/`validate_web_ready_dir`) validates the new layout and enforces cross-artifact consistency (reachable chapter image refs, manifest path existence, `page_count` drift, orphan-image warnings).
+
+### P0 Cleanup & Hard-Gate Upgrades
+- Added `audit_deliverables.scan_latex_residue()` (reports into `checks["latex_residue"]`) for backslash-free LaTeX residue — `mathbf`, `textbf`, `textit`, `textrm`, `textsubscript`, `textsuperscript`, `mathrm`, `frac\d{1,2}`, `(?<!ane)cdot`, and CJK/bracket-adjacent naked `arrow` — catching `water mathbfvapour`, `vtextsubscript…`, `frac12`, `cdot s cdot s … arrow …` that `\...`/`$` checks miss.
+- Added `audit_deliverables --layout {single-column,multi-column,card}`: dual-column vocabulary / card layouts downgrade linear-coverage and table-DOM structural failures to `warn` (verify visually) without breaking the strict single-column tests.
+- Documented (in `build-and-qa.md`, `SKILL.md`, `route-a-cloud.md`) the circle-number degradation normalization (①–⑩/❶–❿ → plain digits, `®n.`, missing first-line POS) with headword-summary POS sync, and the authoritative phonetics dictionary pitfall (avoid `open-dict-data/ipa-dict/en_UK.txt`; prefer `skywind3000/ECDICT` `ecdict.csv`, MIT, clean embedded backslashes).
+
+### P2 Typesetting & Troubleshooting Documentation
+- Documented dual-column reading order and bottom-banner maxim recombination, inline-style boundary hard assertions (`vt.`/`vi.` split, `hug ging`, italic swallowing `【词组】`/`[口]`), symmetric centered-margin `|L-R|` verification and programmatic index rebuild, honest `source_defects.json` (`count=0`) semantics, and SoMark/SoPDF avoidance (`output_formats=markdown,json`; `zip+markdown` → `code=1105`; chunks `<300 pages / <200 MB`).
+- Bumped `plugin.json` to `1.4.0` and synchronized README, workflows, reliability notes, skill entry, folder spec, web-export spec, build/QA reference, route guides, and onboarding.
+- Added regression tests for the flat `07_` layout (no `full.md`, manifest path resolution, `01-front.md` wrong-path capture, orphan/`page_count` checks), the naked LaTeX residue scanner, and multi-column audit degradation. `pytest -q` passes (144 tests + 74 subtests).
+
 ## [1.3.0] - 2026-12-16
 
 ### Delivery Format Contract (Print PDF + Pure Readable Markdown)

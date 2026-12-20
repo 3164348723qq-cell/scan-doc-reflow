@@ -168,7 +168,7 @@ flowchart TD
     Package -->|"核验通过"| Report(["完成默认交付：如实回报 PDF+纯净 MD、pass/warn + 耗时 + 已用额度/Token；询问 07 数据包或 Word"])
     Report --> Ask{"用户需要 07 或 Word？"}
     Ask -->|"否"| Done(["结束"])
-    Ask -->|"网页 / 知识库"| Export07["生成 07_网页与知识库准备/book-slug/：manifest / full.md / chapters / 完整 structured_content.json / image"]
+    Ask -->|"网页 / 知识库"| Export07["生成 07_网页与知识库准备/（单书扁平，多书 --subdir）：md/chapters + md/image + json/manifest + json/structured_content + json/search_index（无 full.md）"]
     Ask -->|"Word：必须先强制告知 07 前置"| Export07
     Export07 -->|"仅网页 / 知识库"| Done
     Export07 -->|"用户要求 Word"| WordBuild["仅从 07 章节纯净 MD + 完整结构化 JSON + image 构建 DOCX，并执行 4 级 Word QA"]
@@ -272,7 +272,7 @@ flowchart TD
 1. **纯净 Markdown 交付稿**：`missing_images == 0`，所有图片采用 `image/文件名` 相对路径（推荐纯 ASCII 小写），填空横线统一使用全角 `＿＿＿＿＿＿`，语义块可使用 `> [!definition/theorem/example/solution/warning]`（大表格放正文顶层不嵌套进引用块），广告/页眉残留命中 `0`；标准 CommonMark/GFM、普通 `$` 数学定界符，**零 HTML/CSS/SVG 打印包装、内联样式或脚本杂质**。
 2. **打印中间层 HTML（`01_工程/byproducts/print_stage.html`）**：仅作 PDF 渲染输入，图片与矢量图内联，`external_http_refs == 0`，不进入最终交付与 `SHA256SUMS.txt`。
 3. **PDF**：页码连续、单调递增层级书签、平滑实心填空横线、`literal_dollar == 0`、`inverted_qmark == 0`、`raw_callout_tags == 0`，抽查关键公式/图表/表格渲染图无裁切重叠。
-4. **目录纯净度**：`05_最终交付/` 无轻量骨架 `<项目名>.json`、打印编译 Markdown、`*.html` 或 `.docx`；打印编译 `*.md`、骨架 JSON 与 `print_stage.html` 仅在 `01_工程/`。
+4. **目录纯净度**：`05_最终交付/` 无轻量骨架 `<项目名>.json`、打印编译 Markdown、`*.html`（仅请求 Word 时允许文件名 `<项目名>.docx`，仍从 `07_` 下游构建）；打印编译 `*.md`、骨架 JSON 与 `print_stage.html` 仅在 `01_工程/`。
 5. **诚实口径**：结构检查、异源校验与渲染门禁通过不等同于「文字/公式准确率 ≥ 99.5%」；未经独立人工盲评时，所有 QA 报告与交付说明不得宣称具体准确率百分比。
 
 #### 第 7 步：透明收工汇报、`07_` 数据包与唯一 Word 下游
@@ -283,11 +283,13 @@ flowchart TD
 2. **本次实际有效总耗时（严格排除人工等待）及各阶段耗时拆分**（对应 `06_归档QA/stage_timings.json`）；
 3. **云端 OCR 额度消耗与剩余（仅云端 A 路线汇报）**：列出本次调用平台、实际消耗页数/次数与实时查询到的剩余额度（未开放余额查询接口的平台则如实报已用页数并提醒在控制台核对；**纯本地 B 路线一律不汇报云端额度**）；
 4. **本次扫描 Agent Token 消耗（换算为「亿」计数单位展示）**：基于真实日志汇总输入、输出与缓存读取量（对应 `06_归档QA/agent_token_usage.json`），纯本地路线可同步列出零 API 费用的本地 OCR 推理 Token 汇总；
-5. **按需衔接 `07_` 与 Word**：收工末尾询问是否需要 `07_网页与知识库准备/<book-slug>/` 通用数据包或 Word（`.docx`）；未获需求前不预建 `07_`。
+5. **按需衔接 `07_` 与 Word**：收工末尾询问是否需要 `07_网页与知识库准备/` 通用数据包或 Word（`.docx`）；未获需求前不预建 `07_`。
 
-若用户需要网页/知识库数据，生成 `07_` 并交付 `manifest.json`、带 YAML Frontmatter 与页码锚点的 `full.md`、带 `prev`/`next` 与 `../image/` 引用的 `chapters/*.md`、完整 `structured_content.json`（或 `<book-slug>.json`，保存完整正文/题目/选项/答案/解析）、有图时的全 ASCII 小写 `image/` 与可选 `search_index.json`（详见[web-export-spec.md](./web-export-spec.md)）。
+若用户需要网页/知识库数据，生成 `07_`（单书扁平、多书 `--subdir`，**无 `full.md`**）并交付：`md/chapters/*.md`（带 `prev`/`next` 与 `../image/` 引用）、`md/image/`（有图时全 ASCII 小写，封面等前置图不得漏迁）、`json/manifest.json`（`files` 指向 `../md/chapters`、`../md/image`、`structured_content.json`、`search_index.json`，并记录 `downstream_docx`）、`json/structured_content.json`（保存完整正文/题目/选项/答案/解析）、可选 `json/search_index.json`（详见[web-export-spec.md](./web-export-spec.md)）。
 
-若用户提出需要 Word，**必须**先明确告知“需要先生成 `07_`，`07_` 完成后立即构建 `.docx`”，再先生成完整 `07_`；Word 仅消费 `07_` 的章节化纯净 Markdown、完整结构化 JSON 与 `image/`，不从打印编译 HTML/Markdown 重跑 Pandoc。Word 输出保留在 `07_网页与知识库准备/<book-slug>/` 下游区域，执行 Word XML 静态全检（`literal_dollar == 0`、`literal_frac == 0`、`empty_omml_slots == 0`、`raw_callout_tags == 0`）与 **Microsoft Word COM → WPS COM → LibreOffice Headless** 静默渲染复测（`inverted_qmark == 0`、`literal_dollar == 0`）；无已安装引擎记 `degraded`，已安装引擎全部失败记 `fail`，未执行记 `not_run`，未知/借用 COM 实例不得隐藏或退出；`07_` 无插图时不留空 `image/`。
+若用户提出需要 Word，**必须**先明确告知“需要先生成 `07_`，`07_` 完成后立即构建 `.docx`”，再先生成完整 `07_`；Word 仅消费 `07_` 的 `md/chapters/*.md`、`json/structured_content.json` 与 `md/image/`，不从打印编译 HTML/Markdown 重跑 Pandoc。Word 成品统一落盘 `05_最终交付/<项目名>.docx`，执行 Word XML 静态全检（`literal_dollar == 0`、`literal_frac == 0`、`empty_omml_slots == 0`、`raw_callout_tags == 0`）与 **Microsoft Word COM → WPS COM → LibreOffice Headless** 静默渲染复测（`inverted_qmark == 0`、`literal_dollar == 0`）；无已安装引擎记 `degraded`，已安装引擎全部失败记 `fail`，未执行记 `not_run`，未知/借用 COM 实例不得隐藏或退出；`07_` 无插图时不留空 `md/image/`。
+
+> **云端 OCR 与词典避坑（1.4.0 实测）**：SoMark/SoPDF 必须 `output_formats=markdown,json`（`zip+markdown` 报 `code=1105`），安全分片 `<300 页 / <200 MB`。音标校验**禁用** `open-dict-data/ipa-dict/en_UK.txt`（eSpeak-NG 偏移重音脏数据），改用学习型权威英音词典（如 `skywind3000/ECDICT` `ecdict.csv`，MIT），并清洗条目内嵌反斜杠 `\`。
 
 ---
 
@@ -300,7 +302,7 @@ flowchart TD
 - [ ] 本地 OCR（如启用）已核验 `/v1/models` 身份、独立端口无碰撞且严守显存串行释放；高精度本地模型仅做重点/抽检校验，不全量复跑
 - [ ] 样页已先于全量识别与疑点核对交付，并获得用户「通过审批」（或如实记录跳过授权）
 - [ ] 全书初稿完成后再一次性集中进 `04_原书疑点核对/`（仅记录原件真实疑点，未混入常规 OCR 修补）
-- [ ] `05_最终交付/` 仅含打印 PDF（及适用拼版）、一份纯净完整 Markdown+image、`delivery_manifest.json` 与 `SHA256SUMS.txt`，无骨架 JSON、打印编译 Markdown、`*.html` 或 `.docx`；PDF/HTML/表格几何门禁满足 `literal_dollar == 0`、`inverted_qmark == 0`、`raw_callout_tags == 0`、`missing_images == 0`
+- [ ] `05_最终交付/` 仅含打印 PDF（及适用拼版）、一份纯净完整 Markdown+image、`delivery_manifest.json` 与 `SHA256SUMS.txt`，无骨架 JSON、打印编译 Markdown、`*.html`（仅请求 Word 时允许文件名 `<项目名>.docx`）；PDF/HTML/表格几何门禁满足 `literal_dollar == 0`、`inverted_qmark == 0`、`raw_callout_tags == 0`、`missing_images == 0`
 - [ ] 若用户请求 Word：已先强制告知 `07_` 前置且随后立即构建；`07_` 完整后仅由章节纯净 MD + 完整结构化 JSON + 有图时的 `image/` 生成 `.docx`，其他 DOCX 路线未使用
 - [ ] 全项目无 `assets/` 目录、无项目外残留临时目录、无本机绝对路径硬编码写入清单；纯本地项目零 `03_云端*` 目录
 - [ ] 收工报告完整包含有效总耗时及分阶段耗时、Agent Token 消耗（换算亿单位），以及云端额度消耗与剩余（仅云端 A 路线）

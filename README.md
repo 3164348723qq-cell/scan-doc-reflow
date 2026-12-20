@@ -12,7 +12,7 @@
 > - **出版级 PDF 与纯净可读 Markdown 分层**：HTML/CSS/SVG 耦合的排版编译稿与轻量骨架 JSON 严格留在 `01_工程/`，打印 HTML 退回 `01_工程/byproducts/`；交付端只保留一份标准 CommonMark/GFM、普通 `$` 数学定界符、无任何打印包装杂质的完整可读 Markdown。PDF 支持 GoTo 哨兵精确书签、跨页表格表头重复与几何审计、填空题短横线双层防丢、HTML/CSS 思维导图转高清 PNG 与语义 Callout。
 > - **Word 仅走 `07_` 下游**：需要 `.docx` 时先生成 `07_网页与知识库准备/`，再仅消费其中的章节化纯净 Markdown、完整结构化 JSON 与图片构建原生 OMML 公式 Word，并启用 **4 级自适应 DOCX 质检**；避免从打印编译源重复读取与重跑 Pandoc 的 Token 返工。
 > - **双页红圈疑点核对台**：原件模糊、涂改或疑似笔误绝不私自猜写，全书初稿后一次性生成 **原图 × 重排 PDF 双页对照 HTML 核对台**，支持跨页独立红圈批注、键盘快捷键、自动存档与一键批处理回填。
-> - **按需衔接知识库、网页开发与 Word**：`07_网页与知识库准备/<book-slug>/` 提供 `manifest.json`、`full.md`、`chapters/*.md`、完整 `structured_content.json`、有图时的全 ASCII 小写 `image/` 与可选搜索索引，适配 Astro / VitePress / Obsidian / 自研前端，并作为 Word 的唯一数据源。
+> - **按需衔接知识库、网页开发与 Word**：`07_网页与知识库准备/`（单书扁平按类型分为 `md/chapters`+`md/image` 与 `json/manifest`+`json/structured_content`+可选 `search_index`，多书用 `--subdir`，无 `full.md`）适配 Astro / VitePress / Obsidian / 自研前端，并作为 Word 的唯一数据源。
 > - **极轻零重型依赖**：仅需 Python + 5 个轻量 pip 包（含 `pypandoc-binary` 开箱自带 Pandoc）+ 系统自带 Edge/Chrome；**不需要** TeX Live、Node.js、Docker、WSL2 或 Ollama。
 
 ---
@@ -32,7 +32,7 @@ flowchart LR
     Check --> Out["⑥ 交付 PDF + 纯净完整 Markdown（05_最终交付）"]
     Out --> Ask{"需要 07 数据包或 Word？"}
     Ask -->|"否 / 收工"| Report(["如实汇报成品、耗时与 Token"])
-    Ask -->|"网页/知识库"| Export07["生成 07_网页与知识库准备/book-slug/"]
+    Ask -->|"网页/知识库"| Export07["生成 07_网页与知识库准备/（md/ + json/，无 full.md）"]
     Ask -->|"Word（先强制告知）"| Export07
     Export07 -->|"仅网页/知识库"| Report
     Export07 -->|"用户要求 Word"| Word["仅从 07 章节 MD + 完整结构化 JSON + 图片构建 DOCX"]
@@ -99,6 +99,7 @@ python skills/scan-doc-reflow/scripts/preflight.py
 ```text
 05_最终交付/
 ├─ <项目名>.pdf                         # 打印成品；适用时可另附拼版打印 PDF
+├─ <项目名>.docx                        # 仅当用户请求 Word：仅从 07_ 下游构建（是文件，不是 docx/ 目录）
 ├─ delivery_manifest.json
 ├─ SHA256SUMS.txt
 └─ markdown-with-picture/
@@ -118,20 +119,21 @@ python skills/scan-doc-reflow/scripts/preflight.py
 
 ### `07_网页与知识库准备/`：网页、知识库与 Word 唯一上游
 
-当用户需要网页/知识库数据，或提出需要 Word 时，生成 `07_网页与知识库准备/<book-slug>/`（默认不预建）：
+当用户需要网页/知识库数据，或提出需要 Word 时，生成 `07_网页与知识库准备/`（默认不预建；单本书扁平按类型分组，多本书用 `--subdir <slug>/`，**不再生成 `full.md`**）：
 
 ```text
-07_网页与知识库准备/<book-slug>/
-├─ manifest.json                       # 图书元数据、目录（TOC）、资产索引
-├─ full.md                             # 完整纯净 Markdown + YAML Frontmatter + 页码锚点
-├─ chapters/                           # 按章节/单元切分的纯净 Markdown，含 prev/next 与 ../image/ 链接
-├─ structured_content.json             # 或等价 <book-slug>.json，实际路径记入 manifest.files
-├─ image/                              # 有图时必需；全部 ASCII 小写文件名
-└─ search_index.json                   # 可选搜索索引
+07_网页与知识库准备/
+├─ md/
+│  ├─ chapters/                        # 唯一章节化 Markdown，含 prev/next 与 ../image/ 链接
+│  └─ image/                           # 有图时必需，全 ASCII 小写（封面等前置图不得漏迁）
+└─ json/
+   ├─ manifest.json                    # 元数据、TOC、资产索引、files 路径与 downstream_docx
+   ├─ structured_content.json          # 完整结构化数据
+   └─ search_index.json                # 可选搜索索引
 ```
 
-- `structured_content.json`（等价约定别名 `<book-slug>.json`，单次只取其一并记入 `manifest.files`）保存完整语义结构与题库数据，不是被退回 `01_工程/` 的轻量骨架；无插图时不保留空 `image/`。
-- **Word 生成只允许发生在 `07_` 下游**：仅消费 `07_` 的章节化纯净 Markdown、完整结构化 JSON 与 `image/`，生成的原生 OMML Word 留在 `07_网页与知识库准备/<book-slug>/<项目名>.docx` 下游位置，并执行静态 XML + Word / WPS / LibreOffice 静默渲染等 **4 级自适应质检**。不得从 `01_工程/` 打印编译 HTML/Markdown 直接生成，也不得在 `02_样页审阅/` 或默认 PDF 构建中生成；请求 Word 时须先执行上面的强制提示，`07_` 完成后立即构建。
+- `json/structured_content.json` 保存完整语义结构与题库数据，不是被退回 `01_工程/` 的轻量骨架；`json/manifest.json.files` 指向 `../md/chapters`、`../md/image`、`structured_content.json`、`search_index.json`，顶层 `downstream_docx` 记录 Word 成品目标 `05_最终交付/<项目名>.docx`；无插图时不保留空 `md/image/`。
+- **Word 生成只允许发生在 `07_` 下游**：仅消费 `07_` 的 `md/chapters/*.md`、`json/structured_content.json` 与 `md/image/`，成品统一落盘 `05_最终交付/<项目名>.docx`，并执行静态 XML + Word / WPS / LibreOffice 静默渲染等 **4 级自适应质检**。不得从 `01_工程/` 打印编译 HTML/Markdown 直接生成，也不得在 `02_样页审阅/` 或默认 PDF 构建中生成；请求 Word 时须先执行上面的强制提示，`07_` 完成后立即构建。
 
 构建器可写 `--qa-out "<项目目录>/06_归档QA/format_qa_matrix.json"`，记录源稿与产物的 SHA-256、字节数与实测门禁；缺图、公式边界、残留 `$` / `¿` / Callout 标签、外部 HTTP 资源、打印包装泄漏或渲染失败会得到 `fail` 并返回退出码 `1`。`validate_project.py --stage delivery` 校验交付目录纯净度、文件集合与哈希绑定；Word QA 仅在 `07_` 下游 Word 流程被请求时运行并如实记录 `pass` / `warn` / `fail` / `degraded` / `not_run`。
 

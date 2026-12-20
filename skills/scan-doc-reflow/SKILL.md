@@ -17,7 +17,7 @@ description: >-
 
 # Scan Doc Reflow
 
-本技能用于将扫描版 PDF 或成组清晰学习笔记图片，默认高质量重排为 **阅读打印 PDF（可含拼版打印页）与一份纯净、零样式、可直接阅读的完整 Markdown+image 包**。HTML/CSS/SVG 耦合的打印编译 Markdown、打印 HTML 和轻量骨架 JSON 只留在 `01_工程/`；`05_最终交付/` 不含骨架 JSON、打印编译稿或 `.docx`。`07_网页与知识库准备/` 是框架无关、零样式的网页/知识库数据包，也是生成 Word（`.docx`）的唯一上游。
+本技能用于将扫描版 PDF 或成组清晰学习笔记图片，默认高质量重排为 **阅读打印 PDF（可含拼版打印页）与一份纯净、零样式、可直接阅读的完整 Markdown+image 包**。HTML/CSS/SVG 耦合的打印编译 Markdown、打印 HTML 和轻量骨架 JSON 只留在 `01_工程/`；`05_最终交付/` 默认只收打印 PDF 与一份纯净完整 Markdown（不含骨架 JSON、打印编译稿），仅当用户请求 Word 时额外落盘 `05_最终交付/<项目名>.docx`（仍严格从 `07_` 下游构建）。`07_网页与知识库准备/` 是框架无关、零样式的网页/知识库数据包，也是生成 Word（`.docx`）的唯一上游。
 
 > **Word（`.docx`）强制提示规则**：只要用户提出需要 Word（`.docx`），Agent **必须**先明确告知用户：请求 `.docx` 需要先生成 `07_网页与知识库准备/`，且 `07_` 完成后会立即启动 `.docx` 构建。所有其他 `.docx` 生成路线均已移除。
 
@@ -73,9 +73,9 @@ description: >-
      4. **本次扫描 Agent Token 消耗统计（换算为「亿」计数单位展示）**；
      5. **收工末尾主动询问**：是否需要 `07_网页与知识库准备/` 通用数据包或 Word（`.docx`）；未获明确需求前绝不预建 `07_`。
 6. **步骤 5 — `07_` 数据源与唯一 Word 下游（仅按用户需求）**
-   - 若用户只要网页/知识库数据，生成 `07_网页与知识库准备/<book-slug>/` 并交付。
-   - 若用户提出需要 Word，先执行强制提示，再无例外地先生成 `07_`；其内容必须包含 `manifest.json`、带 YAML Frontmatter 与页码锚点的 `full.md`、带 `prev`/`next` 与 `../image/` 引用的 `chapters/*.md`、完整 `structured_content.json`（等价别名 `<book-slug>.json`，保存完整正文/练习/选项/答案/解析，并将实际文件名记入 `manifest.files`）、有图时的全 ASCII 小写 `image/` 与可选 `search_index.json`。`07_` 完成后立即启动 `.docx` 构建。
-   - Word 仅可消费 `07_` 的章节化纯净 Markdown、完整结构化 JSON 与 `image/`，不得读取 `01_工程/` 打印编译 HTML/Markdown 重跑 Pandoc；生成物留在 `07_网页与知识库准备/<book-slug>/<项目名>.docx` 下游位置，并运行静态 XML 全检与 **Microsoft Word COM → WPS COM → LibreOffice Headless** 静默导出复测的 4 级自适应质检，如实记录 `pass` / `warn` / `fail` / `degraded` / `not_run`。
+   - 若用户只要网页/知识库数据，生成 `07_网页与知识库准备/`（单书扁平按类型分为 `md/chapters`+`md/image` 与 `json/manifest`+`json/structured_content`+可选 `json/search_index`；多书用 `--subdir <slug>/`；**无 `full.md`**）并交付。
+   - 若用户提出需要 Word，先执行强制提示，再无例外地先生成 `07_`；其内容必须包含 `md/chapters/*.md`（带 `prev`/`next` 与 `../image/`）、`md/image/`（有图时全 ASCII 小写，封面等前置图不得漏迁）、`json/manifest.json`（`files` 指向 `../md/chapters`、`../md/image`、`structured_content.json`、`search_index.json`，并记录 `downstream_docx`）、`json/structured_content.json`（保存完整正文/练习/选项/答案/解析）、可选 `json/search_index.json`。`07_` 完成后立即启动 `.docx` 构建。
+   - Word 仅可消费 `07_` 的 `md/chapters/*.md`、`json/structured_content.json` 与 `md/image/`，不得读取 `01_工程/` 打印编译 HTML/Markdown 重跑 Pandoc；成品统一落盘 `05_最终交付/<项目名>.docx`，并运行静态 XML 全检与 **Microsoft Word COM → WPS COM → LibreOffice Headless** 静默导出复测的 4 级自适应质检，如实记录 `pass` / `warn` / `fail` / `degraded` / `not_run`。
 
 ---
 
@@ -96,3 +96,11 @@ description: >-
 - 核对台自动 PDF 必须通过 `01_工程/` 轻量骨架 JSON 的源件／版本／文件哈希绑定；旧样页和任意首个 PDF 不得静默接入，绑定骨架也不得复制进交付目录。历史 PDF 覆盖需 `--reflowed-pdf`、`--allow-unverified-reflowed` 和 `--override-reason`。旧原图缓存也必须核验源 PDF、页码、DPI 和图片哈希，失配重渲染。
 - `--start-page` / `--page-map` 是 OCR 分片到一基全局源 PDF 页码的映射参数，parse 提交保存、resume 默认复用。不要把分片局部页码直接用于疑点 `pdf_page`。
 - 用户 Markdown / JSON / CSS 兼容 UTF-8 BOM，输出 UTF-8；Windows PowerShell / cmd / Bash 的终端及重定向编码设置见 [构建与 QA](./references/build-and-qa.md#分片页码与-bom--windows-编码)，QA 优先使用 `--qa-out` 文件而非 shell 重定向。
+
+## 词汇/工具书与双栏排版硬规范（1.4.0 实战沉淀）
+
+- **圈号与词头摘要（词汇/工具书）**：检查并修复 `①–⑩`/`❶–❿` 退化为纯数字（如 `2 adj.`）、误识别（如 `®n.`）及多词性首行缺圈号；词头首行摘要词性必须与正文各词性块一致。硬断言 `plain_digit=0`、`multi_pos_bad=0`、`reg_copy_tm=0`（正文 ®/©/™ 仅允许封面品牌 1 处 ® 上标）。
+- **双栏阅读序与单元末尾格言**：双栏严禁仅按几何 `(y,x)` 排序，应「先整栏上→下、再左→右栏」，避免把单元末尾格言劈成左右两半；格言按原始 `bbox` 的 `(y,x)` 重拼并跨栏置于单元末页最底部居中（英文斜体加粗 → (国)作者 → 中文 → ——[国]作者）。
+- **内联样式边界**：`vt.`/`vi.` 不得跨标签劈开，`<strong>` 词尾不得被空格切分（如 `hug ging`），斜体 `example-en` 不得吞掉 `【词组】`/`[口]` 的左方括号；`audit_deliverables.py --layout multi-column|card` 把双栏/卡片的结构与线性覆盖检查降级为 `warn` 并提示人工看版，默认单栏仍严格。
+- **对称页边距与索引重建**：取消奇偶镜像偏移时验收 `|L-R|` 对称差与 0.0° 文本倾角；坏损原书多栏索引禁止照搬 OCR，改由清洗后真实词条 + 重排后真实页码程序化重建（单词左对齐、点线引导、页码右对齐）。
+- **诚实口径与云端避坑**：`source_defects.json` 的 `count=0` 仅表示未登记原书自身模糊/涂改/残缺，**不代表全书零 OCR 瑕疵**；SoMark/SoPDF 必须 `output_formats=markdown,json`（`zip+markdown` 报 `code=1105`），安全分片 `<300 页 / <200 MB`；音标禁用 `open-dict-data/ipa-dict/en_UK.txt`，改用 ECDICT 类权威英音并清洗条目内嵌反斜杠。

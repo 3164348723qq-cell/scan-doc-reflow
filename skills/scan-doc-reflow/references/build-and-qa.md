@@ -1,8 +1,10 @@
 # 构建、纯净交付、可选题库版式、元数据与 QA
 
-所有命令从仓库根目录运行，示例中的 `project/` 指实际项目根目录。1.3.0 契约把工程态与交付态分开：与 HTML/CSS/SVG 耦合的打印编译 Markdown、轻量标题/元数据/`build_binding` 骨架 JSON 与 `print_stage.html` / `sample_print_stage.html` 全部留在 `01_工程/`；`05_最终交付/` 只收打印 PDF 与一份纯净、零样式、完整可读的 `markdown-with-picture/<项目名>.md` + `image/`。`07_网页与知识库准备/` 是网页/知识库数据源，也是 Word 的唯一上游。
+所有命令从仓库根目录运行，示例中的 `project/` 指实际项目根目录。1.3.0/1.4.0 契约把工程态与交付态分开：与 HTML/CSS/SVG 耦合的打印编译 Markdown、轻量标题/元数据/`build_binding` 骨架 JSON 与 `print_stage.html` / `sample_print_stage.html` 全部留在 `01_工程/`；`05_最终交付/` 只收打印 PDF 与一份纯净、零样式、完整可读的 `markdown-with-picture/<项目名>.md` + `image/`。`07_网页与知识库准备/` 是网页/知识库数据源，也是 Word 的唯一上游。
 
 > **Word（`.docx`）强制提示规则**：只要用户提出需要 Word（`.docx`），Agent **必须**先明确告知用户：请求 `.docx` 需要先生成 `07_网页与知识库准备/`，且 `07_` 完成后会立即启动 `.docx` 构建。所有其他 `.docx` 生成路线均已移除。
+
+> **1.4.0 交付布局（实战沉淀）**：单本书 `07_网页与知识库准备/` 扁平按类型分组为 `md/`（`chapters/` + `image/`）与 `json/`（`manifest.json` + `structured_content.json` + 可选 `search_index.json`），去掉多余 `<book-slug>/` 包裹层，多本书用 `--subdir <slug>/` 子目录；**不再生成 `full.md`**，全本可读 Markdown 只保留 `05_最终交付/markdown-with-picture/<项目名>.md`；`.docx` 成品统一落盘 `05_最终交付/<项目名>.docx`（技术上仍严格仅从 `07_` 下游构建，请求 `.docx` 前必须先提示并先生成 `07_`）。
 
 ## 构建 → 内容审计 → 打包 → 验收
 
@@ -23,7 +25,7 @@ python -B -X utf8 skills/scan-doc-reflow/scripts/validate_project.py --project p
 - `build_deliverables.py` 目前仍直接接受 `--formats pdf,docx,json,md` / `--docx-render-qa` 从打印编译源并行导出 DOCX，并且即使未在 `--formats` 请求 `json`，也仍会**无条件**把轻量 `<book>.json` 骨架写到 `outdir`。这些直接打印源 DOCX 参数与导出路径在规则/契约层**已废弃**，后续应改为先由 `07_` 生成，再从 `07_` 下游构建 Word；当前行为仅作为迁移事实保留。
 - 当前 `build_deliverables.py` 将输入 Markdown 原样复制到交付包，尚未自动剥离 HTML/CSS/SVG 打印包装生成独立纯净交付稿；把骨架 JSON 迁到 `01_工程/`、默认交付收敛为 PDF + 纯净 Markdown、增加纯净度门禁也都是后续代码实现项。
 - `build_defect_workbench.py` 目前仍在候选 PDF 同目录寻找同名 JSON 作为 `build_binding`；1.3.0 契约要求绑定骨架位于 `01_工程/`，不得为兼容旧查询而把骨架泄漏进 `02_样页审阅/` 或 `05_最终交付/`。
-- `export_web_ready.py` 目前生成 `manifest.json`、`full.md`、按 H1 切分的 `chapters/*.md`、按需 `image/` 与可选 `search_index.json`，尚未生成完整 `structured_content.json` 或运行下游 Word 构建。
+- `export_web_ready.py` 已升级为 1.4.0 扁平布局：生成 `md/chapters/*.md`、`md/image/`、`json/manifest.json`、`json/structured_content.json` 与可选 `json/search_index.json`，**不再生成 `full.md`**；`manifest.json` 的 `files` 记录 `../md/chapters`、`../md/image`、`structured_content.json`、`search_index.json` 相对路径，顶层 `downstream_docx` 记录 Word 成品目标 `05_最终交付/<项目名>.docx`。消费 `07_` 的下游 Word 构建入口仍属后续实现项。
 
 | 状态 | 实际含义 |
 |---|---|
@@ -34,7 +36,7 @@ python -B -X utf8 skills/scan-doc-reflow/scripts/validate_project.py --project p
 | `skipped` | 仅用于某个显式可选子检查被明确跳过；当前旧脚本在跳过 DOCX 时仍可能写入该状态，属于迁移兼容 |
 | `not_run` | 该项未执行，例如未请求下游 Word，或 Word 流程未执行渲染复验 |
 
-`unknown` 用于未测量的耗时、OCR 记录或原件疑点资料，不代表 QA 通过。构建汇总优先级为 `fail` → `warn` → `degraded` → `pass`，请同时查看分项。交付验证拒绝失败、无效状态、待办占位、顶层门禁未执行、源件或成品哈希过期，以及 `05_最终交付/` 中的骨架 JSON、打印编译 Markdown、HTML 或 `.docx` 泄漏；允许的 `warn` / `degraded` 必须在报告中说明。PDF 表格拓扑项明确为 `not_run`，若用户请求下游 Word，则由 `07_` Word QA 提供逻辑单元格核验；文字审计不能替代看图复核。
+`unknown` 用于未测量的耗时、OCR 记录或原件疑点资料，不代表 QA 通过。构建汇总优先级为 `fail` → `warn` → `degraded` → `pass`，请同时查看分项。交付验证拒绝失败、无效状态、待办占位、顶层门禁未执行、源件或成品哈希过期，以及 `05_最终交付/` 中的骨架 JSON、打印编译 Markdown、HTML 泄漏（`.docx` 仅允许作为已请求的 `<项目名>.docx` 成品，仍从 `07_` 下游构建）；允许的 `warn` / `degraded` 必须在报告中说明。PDF 表格拓扑项明确为 `not_run`，若用户请求下游 Word，则由 `07_` Word QA 提供逻辑单元格核验；文字审计不能替代看图复核。
 
 ## 样页审阅与纯净可读 Markdown
 
@@ -117,22 +119,66 @@ python -B -X utf8 skills/scan-doc-reflow/scripts/build_defect_workbench.py --pro
 
 ## `07_网页与知识库准备/` 与唯一 Word 下游
 
-当用户需要网页/知识库数据，或明确要求 Word 时，在 `07_网页与知识库准备/<book-slug>/` 生成：
+当用户需要网页/知识库数据，或明确要求 Word 时，在 `07_网页与知识库准备/` 内生成（单本书扁平，多本书用 `--subdir <slug>/`；**无 `full.md`**）：
 
 ```text
-<book-slug>/
-├─ manifest.json                   # 元数据、TOC、chapters、assets 与 files 实际路径
-├─ full.md                         # 完整纯净 Markdown + YAML Frontmatter + 页码锚点
-├─ chapters/*.md                   # 章节/单元切分 + prev/next + ../image/ 引用
-├─ structured_content.json         # 规范名；或等价 <book-slug>.json，路径写入 manifest.files
-├─ image/                          # 有图时必需，全 ASCII 小写；无图时不留空目录
-└─ search_index.json               # 可选
+07_网页与知识库准备/
+├─ md/
+│  ├─ chapters/*.md                # 唯一章节化 Markdown + prev/next + ../image/ 引用
+│  └─ image/                       # 有图时必需，全 ASCII 小写（封面等前置图不得漏迁）；无图不留空目录
+└─ json/
+   ├─ manifest.json                # 元数据、TOC、chapters、assets、files 路径与 downstream_docx
+   ├─ structured_content.json      # 完整结构化数据（规范名）
+   └─ search_index.json            # 可选（--include-search-index）
 ```
 
-- `structured_content.json` / `<book-slug>.json` 必须保存完整章节语义结构、练习/题目、选项、答案与解析（存在时），不能用 `01_工程/` 轻量骨架代替。
-- **Word 只允许从 `07_` 下游生成**：先发送强制提示，再生成完整 `07_`，随后立即消费其 `chapters/*.md` + 完整结构化 JSON + 有图时的 `image/` 构建 `.docx`（例如 `07_网页与知识库准备/<book-slug>/<项目名>.docx`）。禁止消费 `01_工程/` 打印编译 MD/HTML、样页或默认 PDF 链路。
+- `json/structured_content.json` 必须保存完整章节语义结构、练习/题目、选项、答案与解析（存在时），不能用 `01_工程/` 轻量骨架代替。`json/manifest.json.files` 必须指向 `../md/chapters`、`../md/image`、`structured_content.json`、`search_index.json`，并在顶层 `downstream_docx` 记录 Word 成品目标 `05_最终交付/<项目名>.docx`。
+- **Word 只允许从 `07_` 下游生成**：先发送强制提示，再生成完整 `07_`，随后立即消费其 `md/chapters/*.md` + `json/structured_content.json` + 有图时的 `md/image/` 构建 `.docx`，成品落盘 `05_最终交付/<项目名>.docx`。禁止消费 `01_工程/` 打印编译 MD/HTML、样页或默认 PDF 链路。
 - 下游 Word 继续使用原生可编辑 OMML、表格与高分辨率图片，并执行 4 级自适应质检：纯 Python Word XML 静态全检（`literal_dollar == 0`、`literal_frac == 0`、`empty_omml_slots == 0`、`raw_callout_tags == 0`、孤立运算符与媒体完整），再依次探测 **Microsoft Word COM → WPS COM → LibreOffice Headless** 静默导出 PDF，复测 `inverted_qmark == 0`、`literal_dollar == 0`。无引擎为 `degraded`，已安装引擎全部失败为 `fail`，未执行渲染为 `not_run`；借用/未知 COM 实例不隐藏或退出。
-- 现有 `export_web_ready.py` 尚未生成完整结构化 JSON，也尚无新的 `07_` 下游 Word 入口；这是 1.3.0 实现后续项。当前脚本仍可直出 DOCX 的参数/逻辑仅作为迁移兼容参考，不构成 1.3.0 支持路线。
+- `export_web_ready.py` 现已生成 `md/` + `json/`（含 `structured_content.json`、无 `full.md`）；`07_` 下游 Word 入口仍属后续实现项，当前 `build_deliverables.py` 直出 DOCX 的参数/逻辑仅作为迁移兼容参考，不构成 v1.4.0 支持路线。
+
+## 清洗与排版硬规范（1.4.0 实战沉淀，源自 442 页《红宝书》全书重排）
+
+### 裸 LaTeX 残渣扫描（P0）
+- `audit_deliverables.scan_latex_residue()` 增加**无反斜杠裸 LaTeX 残渣**扫描并计入 `checks["latex_residue"]`（命中即 `fail`）。至少覆盖 `mathbf`、`textbf`、`textit`、`textrm`、`textsubscript`、`textsuperscript`、`mathrm`、`frac\d{1,2}`、`(?<!ane)cdot`，以及中文/括号邻近的裸 `arrow`。
+- 目的：捕捉只查 `\...`/`$` 会漏掉的 `water mathbfvapour`、`vtextsubscript…`、`frac12`、`cdot s cdot s … arrow …` 等残渣；`arrow` 仅在邻近 CJK/括号/逗号时报告，避免误伤英文 `draw an arrow`，`anecdote` 中的 `cdot` 不误报，代码/公式内的 `\mathbf` 已掩膜不重复报告。
+
+### `07_` 跨产物一致性校验（P0）
+- `validate_project.audit_web_ready_dir()`（严格错误）与 `validate_web_ready_dir()`（仅错误列表）检查：
+  - `md/chapters/*.md` 内所有相对图片引用真实可达（`../image/...`；`01-front.md` 少写 `../` 会被捕获为逃逸/缺失）；
+  - `json/manifest.json.files` 的 `chapters_dir` / `image_dir` / `structured_content` / `search_index` 指向的文件/目录存在且不越界；
+  - `manifest.book.page_count` 与 `01_工程/00_共享/project_manifest.json` 不一致即为 **page_count 漂移** 错误；`structured_content.json` 的 page_count 也需一致；
+  - `md/image/` 中的孤图（未被任何章节引用）列为 **提醒（warnings）**，与严格错误清晰区分。
+
+### 圈号退化归一化 + 词头摘要同步（P0，词汇/工具书）
+- 全书扫描并修复 `①–⑩` / `❶–❿` 退化为纯数字（如 `2 adj.`）、误识别（如 `®n.`）及多词性首行缺圈号；词头首行摘要词性必须与正文各词性块一致。
+- 硬断言：`plain_digit=0`、`multi_pos_bad=0`、`reg_copy_tm=0`（正文 ®/©/™ 仅允许封面品牌 1 处 ® 上标）。
+
+### 权威音标词典避坑（P0）
+- **严禁**使用 `open-dict-data/ipa-dict/en_UK.txt`（eSpeak-NG 偏移重音脏数据，如 `ɹɪlˈaɪəbəl` / `ɐbnˈɔːməl`）。
+- 推荐学习型权威英音（BrE）词典，如 `skywind3000/ECDICT` 的 `ecdict.csv` phonetic 字段（MIT 许可）；统一 `'→ˈ`、`,→ˌ`、`:→ː`、`ɹ→r`，并清洗词典条目内嵌反斜杠 `\`（避免 `[fl\lambdad]` 之类 LaTeX 泄露）。
+
+### 多栏/卡片版式校验适配（P0）
+- `audit_deliverables.py --layout {single-column,multi-column,card}`：双栏词汇书/卡片版式下，线性正文覆盖与表格 DOM 结构检查降级为 `warn` 并附「verify visually」说明，不再硬报 `fail`；默认 `single-column` 模式保持严格，单栏表格测试不受影响。
+
+### 双栏阅读序与底部通栏格言重组（P2）
+- 双栏版式严禁仅用几何 `(y, x)` 排序：应「先整栏上→下，再左→右栏」，避免把单元末尾格言劈成左右两半。
+- 全书单元末尾格言按原始 `bbox` 的 `(y, x)` 提取重拼（排除被误标的音标行），跨两栏统一置于该单元末页最底部居中，固定 4 行：英文格言（斜体加粗）→ `(国)作者`（斜体加粗）→ 中文译文 → `——[国]作者`。
+
+### 内联样式边界硬断言（P2）
+- `vt.`/`vi.` 等词性缩写不得跨标签劈开（`<em>v</em>…t.` 全书零劈开）；`<strong>word</strong>` 与词尾不得被多余空格切开（如 `hug ging`）；斜体 `example-en` 不得吞掉 `【词组】`/`[口]` 等中文注记的方括号左半边。
+- 硬断言：`broken_vt_vi=0`、`part_phrase` 内 `example-en=0`、`example-en` 末尾 `[` 残留=0、`<strong>` 断词空格=0、裸 `**`=0。
+
+### 对称居中页边距校验与坏损索引程序化重建（P2）
+- 取消奇偶镜像偏移时，验收 `|L-R|` 对称差（如 L=R=15mm，实测量级 0.3mm）并检查文本倾角 0.0°。
+- 坏损原书多栏索引禁止照搬 OCR：直接从清洗后的真实词条 + 重排后 PDF 的真实页码程序化重建（Pass 1 真页码 + 结构化词条），单词左对齐、细点线引导、页码右对齐，长词换行不粘连页码。
+
+### `04_` 与 `source_defects.json` 语义诚实（P2）
+- `source_defects.json` 的 `count=0`（items 空）仅表示**未登记原书自身的模糊/涂改/残缺/疑似笔误**，**不代表全书零 OCR 瑕疵**；OCR 误识与清洗修复另记于对应台账，二者不得混淆。
+
+### SoMark / SoPDF 实测避坑（P2）
+- 必须 `output_formats=markdown,json`；使用 `zip+markdown` 会报 `code=1105`。
+- 安全分片：单片 `<300 页` 且 `<200 MB`（实战 300 dpi JPEG、剥离损坏文字层），每片完成立即落盘并查 `/api/v1/usage`，失败先 `resume`，绝不重复提交已成功分片。
 
 ## 分片页码与 BOM / Windows 编码
 

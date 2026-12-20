@@ -93,7 +93,7 @@ flowchart TD
     Package -->|"核验通过"| Report(["完成默认交付：如实回报 PDF+纯净 MD、pass/warn + 耗时 + 本地 Token；询问 07 数据包或 Word"])
     Report --> Ask{"用户需要 07 或 Word？"}
     Ask -->|"否"| Done(["结束"])
-    Ask -->|"网页 / 知识库"| Export07["生成 07_网页与知识库准备/book-slug/：manifest / full.md / chapters / 完整 structured_content.json / image"]
+    Ask -->|"网页 / 知识库"| Export07["生成 07_网页与知识库准备/（单书扁平，多书 --subdir）：md/chapters + md/image + json/manifest + json/structured_content + json/search_index（无 full.md）"]
     Ask -->|"Word：必须先强制告知 07 前置"| Export07
     Export07 -->|"仅网页 / 知识库"| Done
     Export07 -->|"用户要求 Word"| WordBuild["仅从 07 章节纯净 MD + 完整结构化 JSON + image 构建 DOCX，并执行 4 级 Word QA"]
@@ -166,7 +166,7 @@ flowchart TD
 
 ### 第 6 步：PDF + 纯净可读 Markdown 构建、公式防线与硬性验收门禁
 
-最终成品纯净输出至 `05_最终交付/`，只允许打印 PDF（及适用拼版 PDF）、一份 `markdown-with-picture/<项目名>.md` + `image/`、`delivery_manifest.json` 与 `SHA256SUMS.txt`；单文件外层平铺，无 `pdf/`、`docx/`、`html/`、`json/` 包装目录，零 `*.html`、零轻量骨架 `<项目名>.json`、零打印编译 Markdown、零 `.docx`。打印编译 Markdown、骨架 JSON 固定留在 `01_工程/`；打印中间层 HTML 固定写入 `01_工程/byproducts/print_stage.html` 且严禁手改。
+最终成品纯净输出至 `05_最终交付/`，只允许打印 PDF（及适用拼版 PDF）、一份 `markdown-with-picture/<项目名>.md` + `image/`、`delivery_manifest.json` 与 `SHA256SUMS.txt`；单文件外层平铺，无 `pdf/`、`docx/`、`html/`、`json/` 包装目录，零 `*.html`、零轻量骨架 `<项目名>.json`、零打印编译 Markdown；仅当用户请求 Word 时额外落盘 `<项目名>.docx`（仍从 `07_` 下游构建）。打印编译 Markdown、骨架 JSON 固定留在 `01_工程/`；打印中间层 HTML 固定写入 `01_工程/byproducts/print_stage.html` 且严禁手改。
 
 实际执行 `build_deliverables.py --qa-out .../build_qa.json` → `audit_deliverables.py --md .../05_最终交付/markdown-with-picture/<项目名>.md --pdf .../05_最终交付/<项目名>.pdf --html .../print_stage.html --out .../content_audit.json` → `package_delivery.py --project ... --book ... --build-qa ... --audit-json ...` → `validate_project.py --stage delivery`。构建器写 PDF、纯净 Markdown、打印 HTML 与实测报告，打包器写 manifest、SHA 与八份归档；详细命令、状态、UTF-8 BOM／Windows shell 编码及脚本迁移兼容说明见 [build-and-qa.md](build-and-qa.md)。
 
@@ -177,7 +177,7 @@ flowchart TD
 1. **纯净 Markdown 交付稿**：`missing_images == 0`，全部采用 `image/文件名` 相对引用，标准 CommonMark/GFM、普通 `$` 数学定界符、填空横线统一全角 `＿＿＿＿＿＿`，广告/页眉残留命中 `0`，**零 HTML/CSS/SVG 打印包装、内联样式或脚本杂质**。
 2. **打印中间层 HTML（`01_工程/byproducts/print_stage.html`）**：仅作 PDF 渲染输入，不进入交付目录，`external_http_refs == 0`。
 3. **PDF**：单调书签层级正常，平滑实心填空横线、`literal_dollar == 0`、`inverted_qmark == 0`、`raw_callout_tags == 0`，关键图表页抽查无重叠裁切。
-4. **目录纯净度**：`05_最终交付/` 无轻量骨架 JSON、打印编译 Markdown、`*.html` 或 `.docx`；上述工程物仅在 `01_工程/`。
+4. **目录纯净度**：`05_最终交付/` 无轻量骨架 JSON、打印编译 Markdown、`*.html`（仅请求 Word 时允许文件名 `<项目名>.docx`，仍从 `07_` 下游构建）；上述工程物仅在 `01_工程/`。
 5. **公式写法防线**：禁止跨行单 `$...$`；中文行文中的孤立运算符（如 `$=$`、`$+$`、`$= 1$`、`$\rightarrow$`）不要单独包进 `$...$`，避免下游 Word 的 LibreOffice StarMath 产生 `¿`。上游修复须回改工程编译源并重建干净交付稿。
 6. **诚实口径**：未做独立人工盲评时，绝不宣称具体文字/公式准确率百分比。
 
@@ -188,11 +188,11 @@ flowchart TD
 1. **成品与哈希核验**：列出 `05_最终交付/` 的 PDF + 纯净 Markdown、文件规模、渲染与几何门禁实测指标及校验徽章；
 2. **本次实际有效总耗时与分阶段耗时**：严格扣除人工审阅与等待时间，列出初始化、主引擎识别、显存切换、异源校验、样页审阅与全书构建质检各阶段；
 3. **Token 消耗统计（换算「亿」单位）**：基于真实日志汇报 Agent 输入/输出/缓存读取 Token，以及本机 OCR 引擎推理 Token 汇总（零云端 OCR API 费用）；
-4. **按需询问 `07_` 或 Word**：收工末尾询问是否需要 `07_网页与知识库准备/<book-slug>/` 或 Word（`.docx`）；未获需求前不预建 `07_`。
+4. **按需询问 `07_` 或 Word**：收工末尾询问是否需要 `07_网页与知识库准备/` 或 Word（`.docx`）；未获需求前不预建 `07_`。
 
-若用户需要网页/知识库数据，生成 `07_`：`manifest.json`、带 YAML Frontmatter 与页码锚点的 `full.md`、带 `prev`/`next` 与 `../image/` 的 `chapters/*.md`、完整 `structured_content.json`（或 `<book-slug>.json`，保存完整正文/题目/选项/答案/解析）、有图时的全 ASCII 小写 `image/` 与可选 `search_index.json`（详见[web-export-spec.md](./web-export-spec.md)）。
+若用户需要网页/知识库数据，生成 `07_`（单书扁平、多书 `--subdir`，**无 `full.md`**）：`md/chapters/*.md`（带 `prev`/`next` 与 `../image/`）、`md/image/`（有图时全 ASCII 小写，封面等前置图不得漏迁）、`json/manifest.json`（`files` 指向 `../md/chapters`、`../md/image`、`structured_content.json`、`search_index.json` 并记录 `downstream_docx`）、`json/structured_content.json`（保存完整正文/题目/选项/答案/解析）、可选 `json/search_index.json`（详见[web-export-spec.md](./web-export-spec.md)）。
 
-若用户提出需要 Word，**必须**先明确告知“需要先生成 `07_`，`07_` 完成后立即启动 `.docx` 构建”，再先生成完整 `07_`；Word 仅消费 `07_` 的章节化纯净 Markdown、完整结构化 JSON 与 `image/`，生成物留在 `07_网页与知识库准备/<book-slug>/<项目名>.docx` 下游位置，绝不从打印编译源或样页直接生成。下游 Word 执行纯 Python XML 静态全检（`literal_dollar == 0`、`literal_frac == 0`、`empty_omml_slots == 0`、`raw_callout_tags == 0`、孤立运算符与插图媒体完整）与 **Microsoft Word COM → WPS COM → LibreOffice Headless** 静默渲染复测（`inverted_qmark == 0`、`literal_dollar == 0`）；无已安装渲染器记 `degraded`，已安装引擎全部失败记 `fail`，未执行记 `not_run`，借用/未知 COM 实例不得隐藏或退出；`07_` 无插图时不留空 `image/`。
+若用户提出需要 Word，**必须**先明确告知“需要先生成 `07_`，`07_` 完成后立即启动 `.docx` 构建”，再先生成完整 `07_`；Word 仅消费 `07_` 的 `md/chapters/*.md`、`json/structured_content.json` 与 `md/image/`，成品统一落盘 `05_最终交付/<项目名>.docx`，绝不从打印编译源或样页直接生成。下游 Word 执行纯 Python XML 静态全检（`literal_dollar == 0`、`literal_frac == 0`、`empty_omml_slots == 0`、`raw_callout_tags == 0`、孤立运算符与插图媒体完整）与 **Microsoft Word COM → WPS COM → LibreOffice Headless** 静默渲染复测（`inverted_qmark == 0`、`literal_dollar == 0`）；无已安装渲染器记 `degraded`，已安装引擎全部失败记 `fail`，未执行记 `not_run`，借用/未知 COM 实例不得隐藏或退出；`07_` 无插图时不留空 `md/image/`。
 
 ---
 
@@ -205,6 +205,6 @@ flowchart TD
 - [ ] 样页已先于全量识别与疑点核对交付，并获得用户「通过审批」
 - [ ] `01_工程/02_全书/` 已开启落盘机械拦截与防复读重试；B1 校验仅狙击风险/抽检页
 - [ ] 原件自身疑点已统一登记于 `06_归档QA/source_defects.json`，未混入常规 OCR 修补
-- [ ] `05_最终交付/` 仅含打印 PDF（及适用拼版）、一份纯净完整 Markdown+image、`delivery_manifest.json` 与 `SHA256SUMS.txt`，无骨架 JSON、打印编译 Markdown、`*.html` 或 `.docx`，并满足 PDF/HTML/表格几何与纯净 Markdown 门禁
+- [ ] `05_最终交付/` 仅含打印 PDF（及适用拼版）、一份纯净完整 Markdown+image、`delivery_manifest.json` 与 `SHA256SUMS.txt`，无骨架 JSON、打印编译 Markdown、`*.html`（仅请求 Word 时允许文件名 `<项目名>.docx`），并满足 PDF/HTML/表格几何与纯净 Markdown 门禁
 - [ ] 全项目零 `03_云端*`、零 `assets/`、零本机绝对路径硬编码；如请求 Word，已先强制告知 `07_` 前置并由完整 `07_` 下游构建及验收
 - [ ] 收工报告完整包含有效总耗时及分阶段耗时、Agent 与本地 OCR Token 消耗（含亿单位），且不含云端额度项

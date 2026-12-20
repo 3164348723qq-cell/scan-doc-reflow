@@ -259,15 +259,17 @@ class WebSafetyTests(WorkspaceCase):
         (md.parent / 'image' / 'Figure One.svg').write_text(SVG, encoding='utf-8')
         result = self.cli('export_web_ready.py', '--project', project, '--md', md, '--slug', 'notes', '--include-search-index')
         self.assertEqual(result.returncode, 0, result.stderr)
-        out = project / '07_网页与知识库准备' / 'notes'
-        self.assertEqual(validate.validate_web_ready_dir(out.parent, project), [])
-        self.assertIn('image/figure-one.svg "title"', (out / 'full.md').read_text(encoding='utf-8'))
-        self.assertIn('<CRLF>', (out / 'search_index.json').read_text(encoding='utf-8'))
+        out = project / '07_网页与知识库准备'
+        self.assertEqual(validate.validate_web_ready_dir(out, project), [])
+        chapters_text = '\n'.join(p.read_text(encoding='utf-8') for p in (out / 'md' / 'chapters').glob('*.md'))
+        self.assertIn('../image/figure-one.svg "title"', chapters_text)
+        self.assertIn('<CRLF>', (out / 'json' / 'search_index.json').read_text(encoding='utf-8'))
+        self.assertFalse((out / 'full.md').exists())
         (out / 'unrelated.txt').write_text('preserve me', encoding='utf-8')
         again = self.cli('export_web_ready.py', '--project', project, '--md', md, '--slug', 'notes')
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertEqual((out / 'unrelated.txt').read_text(encoding='utf-8'), 'preserve me')
-        self.assertFalse((out / 'search_index.json').exists())
+        self.assertFalse((out / 'json' / 'search_index.json').exists())
 
     def test_md_only_default_is_disjoint_from_source_directory(self):
         _, md = self.project_source()
@@ -275,34 +277,39 @@ class WebSafetyTests(WorkspaceCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         out = Path(json.loads(result.stdout)['outdir'])
         self.assertEqual(out, md.parent.parent / 'web-ready-standalone')
-        self.assertTrue((out / 'full.md').is_file())
+        self.assertTrue((out / 'md' / 'chapters').is_dir())
+        self.assertTrue((out / 'json' / 'manifest.json').is_file())
+        self.assertFalse((out / 'full.md').exists())
 
     def test_staging_build_failure_preserves_existing_bundle(self):
         project, md = self.project_source()
-        out = project / '07_网页与知识库准备' / 'notes'
-        out.mkdir(parents=True)
-        (out / 'full.md').write_text('old bundle', encoding='utf-8')
+        out = project / '07_网页与知识库准备'
+        (out / 'md' / 'chapters').mkdir(parents=True)
+        sentinel = out / 'md' / 'chapters' / '01-old.md'
+        sentinel.write_text('old bundle', encoding='utf-8')
         argv = ['export_web_ready.py', '--project', str(project), '--md', str(md), '--slug', 'notes']
         with mock.patch.object(sys, 'argv', argv), mock.patch.object(web, 'inspect_asset', side_effect=OSError('simulated read error')):
             with self.assertRaisesRegex(OSError, 'simulated'):
                 web.main()
-        self.assertEqual((out / 'full.md').read_text(encoding='utf-8'), 'old bundle')
+        self.assertEqual(sentinel.read_text(encoding='utf-8'), 'old bundle')
         self.assertTrue((md.parent / 'image' / 'fig.svg').is_file())
         self.assertFalse(list(out.parent.glob('.notes-staging-*')))
 
-    def test_bundle_image_validation_checks_full_and_chapters(self):
+    def test_bundle_image_validation_checks_chapters(self):
         project = self.root / 'project'
-        out = project / '07_网页与知识库准备' / 'notes'
-        (out / 'chapters').mkdir(parents=True)
-        (out / 'image').mkdir()
-        (out / 'manifest.json').write_text('{}', encoding='utf-8')
-        (out / 'image' / 'fig.svg').write_text(SVG, encoding='utf-8')
-        (out / 'full.md').write_text('![valid](image/fig.svg)\n![lost](image/missing.svg)\n', encoding='utf-8')
-        (out / 'chapters' / '01-chapter.md').write_text('![escape](../../outside.svg)\n![undefined][nope]\n![remote](https://example.org/x.png)\n', encoding='utf-8')
-        errors = validate.validate_web_ready_dir(out.parent, project)
-        self.assertEqual(len(errors), 4, errors)
-        self.assertTrue(any('full.md' in e and 'Missing referenced image' in e for e in errors))
-        self.assertEqual(sum('chapters/01-chapter.md' in e for e in errors), 3)
+        out = project / '07_网页与知识库准备'
+        (out / 'md' / 'chapters').mkdir(parents=True)
+        (out / 'md' / 'image').mkdir()
+        (out / 'json').mkdir()
+        (out / 'json' / 'manifest.json').write_text(json.dumps({'files': {
+            'chapters_dir': '../md/chapters', 'image_dir': '../md/image', 'structured_content': 'structured_content.json'}}), encoding='utf-8')
+        (out / 'json' / 'structured_content.json').write_text('{}', encoding='utf-8')
+        (out / 'md' / 'image' / 'fig.svg').write_text(SVG, encoding='utf-8')
+        (out / 'md' / 'chapters' / '01-chapter.md').write_text('![valid](../image/fig.svg)\n![lost](../image/missing.svg)\n', encoding='utf-8')
+        (out / 'md' / 'chapters' / '02-bad.md').write_text('![escape](../../outside.svg)\n![undefined][nope]\n![remote](https://example.org/x.png)\n', encoding='utf-8')
+        errors = validate.validate_web_ready_dir(out, project)
+        self.assertTrue(any('01-chapter.md' in e and 'Missing referenced image' in e for e in errors), errors)
+        self.assertEqual(sum('02-bad.md' in e for e in errors), 3, errors)
 
     def test_image_parser_ignores_code_and_math_and_supports_percent_paths(self):
         text = '![actual](image/a%20b.png)\n`![inline](image/no.png)`\n$$\n![math](image/no.png)\n$$\n````\n```\n![fenced](image/no.png)\n````\n'
@@ -312,10 +319,10 @@ class WebSafetyTests(WorkspaceCase):
 
     def test_output_image_directory_alias_to_source_is_refused(self):
         project, md = self.project_source()
-        out = project / '07_网页与知识库准备' / 'notes'
-        out.mkdir(parents=True)
+        out = self.root / 'out'
+        (out / 'md').mkdir(parents=True)
         # Directory junctions work on Windows without symlink privileges.
-        alias = out / 'image'
+        alias = out / 'md' / 'image'
         if os.name == 'nt':
             creation = subprocess.run(['cmd', '/c', 'mklink', '/J', str(alias), str(md.parent / 'image')], capture_output=True)
             self.assertEqual(creation.returncode, 0, creation.stderr)
@@ -323,7 +330,7 @@ class WebSafetyTests(WorkspaceCase):
             alias.symlink_to(md.parent / 'image', target_is_directory=True)
         self.addCleanup(lambda: alias.unlink() if alias.is_symlink() else alias.rmdir())
         before = (md.parent / 'image' / 'fig.svg').read_bytes()
-        result = self.cli('export_web_ready.py', '--project', project, '--md', md, '--slug', 'notes')
+        result = self.cli('export_web_ready.py', '--project', project, '--md', md, '--outdir', out, '--slug', 'notes')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('alias', result.stderr)
         self.assertEqual((md.parent / 'image' / 'fig.svg').read_bytes(), before)
@@ -333,18 +340,19 @@ class WebSafetyTests(WorkspaceCase):
         out.mkdir()
         stage.mkdir()
         for base, content in [(out, 'old'), (stage, 'new')]:
-            (base / 'chapters').mkdir()
-            (base / 'chapters' / '01.md').write_text(content, encoding='utf-8')
-            (base / 'full.md').write_text(content, encoding='utf-8')
+            (base / 'md' / 'chapters').mkdir(parents=True)
+            (base / 'md' / 'chapters' / '01.md').write_text(content, encoding='utf-8')
+            (base / 'json').mkdir()
+            (base / 'json' / 'manifest.json').write_text(content, encoding='utf-8')
         original_replace = Path.replace
         def fail_once(path, target):
-            if path == stage / 'full.md' and target == out / 'full.md':
+            if path == stage / 'md' and target == out / 'md':
                 raise OSError('simulated publish error')
             return original_replace(path, target)
         with mock.patch.object(Path, 'replace', fail_once), self.assertRaisesRegex(OSError, 'simulated'):
             web.publish_web_bundle(stage, out)
-        self.assertEqual((out / 'full.md').read_text(encoding='utf-8'), 'old')
-        self.assertEqual((out / 'chapters' / '01.md').read_text(encoding='utf-8'), 'old')
+        self.assertEqual((out / 'md' / 'chapters' / '01.md').read_text(encoding='utf-8'), 'old')
+        self.assertEqual((out / 'json' / 'manifest.json').read_text(encoding='utf-8'), 'old')
 
 
 def clean_qa():

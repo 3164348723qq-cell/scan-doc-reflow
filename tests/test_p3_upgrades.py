@@ -296,13 +296,13 @@ class BugfixAndGeometryAuditTests(WorkspaceCase):
         )
         res = self.cli("export_web_ready.py", "--project", str(proj), "--slug", "demo-book", "--include-search-index")
         self.assertEqual(res.returncode, 0, res.stderr)
-        bundle = proj / "07_网页与知识库准备/demo-book"
-        toc = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))["toc"]
+        bundle = proj / "07_网页与知识库准备"
+        toc = json.loads((bundle / "json" / "manifest.json").read_text(encoding="utf-8"))["toc"]
         ch1_children = toc[0]["children"]
         self.assertEqual(len(ch1_children), 2)  # H2 nodes only; H3 nested under first H2
         self.assertEqual(ch1_children[0]["children"][0]["level"], 3)
         self.assertNotEqual(ch1_children[0]["id"], ch1_children[1]["id"])
-        idx = json.loads((bundle / "search_index.json").read_text(encoding="utf-8"))
+        idx = json.loads((bundle / "json" / "search_index.json").read_text(encoding="utf-8"))
         has_math_by_title = {s["title"]: s["has_math"] for s in idx["sections"]}
         self.assertFalse(has_math_by_title["第一节 基础"])
         self.assertTrue(has_math_by_title["第二节 进阶"])
@@ -351,6 +351,103 @@ class BugfixAndGeometryAuditTests(WorkspaceCase):
         )
         self.assertTrue(mm_png.is_file())
         self.assertGreater(mm_res["size"][0], 200)
+
+
+class V140FlatLayoutAndResidueTests(WorkspaceCase):
+    def _project(self):
+        from PIL import Image
+        project = self.root / "proj"
+        md = project / "05_最终交付/markdown-with-picture/Notes.md"
+        (md.parent / "image").mkdir(parents=True)
+        Image.new("RGB", (24, 12), (255, 255, 255)).save(md.parent / "image" / "cover.png")
+        md.write_text("# 第一章\n\n![cover](image/cover.png)\n\n正文段落。\n", encoding="utf-8")
+        pm = project / "01_工程/00_共享"
+        pm.mkdir(parents=True)
+        (pm / "project_manifest.json").write_text(
+            json.dumps({"book": {"basename": "Notes", "page_count": 9}}), encoding="utf-8")
+        return project, md
+
+    def test_flat_layout_manifest_paths_and_no_full_md(self):
+        project, _ = self._project()
+        res = self.cli("export_web_ready.py", "--project", project, "--slug", "notes", "--include-search-index")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        root = project / "07_网页与知识库准备"
+        self.assertTrue((root / "md" / "chapters").is_dir())
+        self.assertTrue((root / "md" / "image" / "cover.png").is_file())
+        self.assertFalse((root / "full.md").exists())
+        self.assertFalse((root / "chapters").exists())
+        manifest = json.loads((root / "json" / "manifest.json").read_text(encoding="utf-8"))
+        json_dir = root / "json"
+        for key, want_dir in [("chapters_dir", True), ("image_dir", True),
+                              ("structured_content", False), ("search_index", False)]:
+            target = (json_dir / manifest["files"][key]).resolve()
+            self.assertTrue(target.is_dir() if want_dir else target.is_file(), (key, manifest["files"][key]))
+        self.assertEqual(manifest["downstream_docx"]["path"], "05_最终交付/Notes.docx")
+        structured = json.loads((root / "json" / "structured_content.json").read_text(encoding="utf-8"))
+        self.assertEqual(structured["book"]["page_count"], 9)
+        self.assertEqual(validate.validate_web_ready_dir(root, project), [])
+
+    def test_front_chapter_wrong_relative_image_path_is_caught(self):
+        project = self.root / "proj2"
+        root = project / "07_网页与知识库准备"
+        (root / "md" / "chapters").mkdir(parents=True)
+        (root / "md" / "image").mkdir()
+        (root / "json").mkdir()
+        (root / "json" / "manifest.json").write_text(json.dumps({"files": {
+            "chapters_dir": "../md/chapters", "image_dir": "../md/image",
+            "structured_content": "structured_content.json"}}), encoding="utf-8")
+        (root / "json" / "structured_content.json").write_text("{}", encoding="utf-8")
+        (root / "md" / "image" / "cover.png").write_bytes(b"\x89PNG")
+        # Wrong: missing ../ -> resolves under md/chapters/image/cover.png
+        (root / "md" / "chapters" / "01-front.md").write_text("![cover](image/cover.png)\n", encoding="utf-8")
+        errors = validate.validate_web_ready_dir(root, project)
+        self.assertTrue(any("01-front.md" in e for e in errors), errors)
+        (root / "md" / "chapters" / "01-front.md").write_text("![cover](../image/cover.png)\n", encoding="utf-8")
+        self.assertEqual(validate.validate_web_ready_dir(root, project), [])
+
+    def test_orphan_image_warns_and_page_count_drift_errors(self):
+        project, _ = self._project()
+        self.assertEqual(self.cli("export_web_ready.py", "--project", project, "--slug", "notes").returncode, 0)
+        root = project / "07_网页与知识库准备"
+        (root / "md" / "image" / "orphan.png").write_bytes(b"\x89PNG")
+        report = validate.audit_web_ready_dir(root, project)
+        self.assertTrue(any("orphan.png" in w for w in report["warnings"]), report)
+        manifest_path = root / "json" / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["book"]["page_count"] = 7
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.assertTrue(any("page_count drift" in e for e in validate.validate_web_ready_dir(root, project)))
+
+    def test_scan_latex_residue_flags_naked_commands(self):
+        for text in ("water mathbfvapour rising", "vtextsubscript2 bad", "value frac12 here",
+                     "cdot s cdot s → 逻辑 arrow 学"):
+            self.assertTrue(audit.scan_latex_residue(text), text)
+        kinds = {hit["kind"] for hit in audit.scan_latex_residue("water mathbfvapour frac12")}
+        self.assertTrue({"mathbf", "frac"} <= kinds, kinds)
+        self.assertEqual(audit.scan_latex_residue("Draw an arrow here in English"), [])
+        self.assertTrue(audit.scan_latex_residue("推理 arrow 逻辑"))
+        self.assertEqual(audit.scan_latex_residue("an anecdote proceeds"), [])
+        self.assertEqual(audit.scan_latex_residue("$\\mathbf{x}$"), [])
+        md = self.root / "res.md"
+        md.write_text("# T\n\nwater mathbfvapour rising\n", encoding="utf-8")
+        target = self.root / "res.txt"
+        target.write_text("T water mathbfvapour rising\n", encoding="utf-8")
+        report = audit.audit_deliverables(md, text=target)
+        self.assertEqual(report["checks"]["latex_residue"]["status"], "fail")
+        self.assertEqual(report["status"], "fail")
+
+    def test_multicolumn_layout_downgrades_structural_failures(self):
+        md = self.root / "two.md"
+        md.write_text("# Doc\n\nLeft column text.\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n", encoding="utf-8")
+        txt = self.root / "two.txt"
+        txt.write_text("Doc Right column text only.\n", encoding="utf-8")
+        single = audit.audit_deliverables(md, text=txt)
+        self.assertEqual(single["checks"]["text_prose"]["status"], "fail")
+        self.assertEqual(single["status"], "fail")
+        multi = audit.audit_deliverables(md, text=txt, layout="multi-column")
+        self.assertEqual(multi["checks"]["text_prose"]["status"], "warn")
+        self.assertIn("advisory", multi["checks"]["text_prose"].get("note", ""))
+        self.assertNotEqual(multi["status"], "fail")
 
 
 if __name__ == "__main__":

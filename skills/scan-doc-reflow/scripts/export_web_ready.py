@@ -2,17 +2,28 @@
 """Framework-agnostic, style-free knowledge-base / web-ready data bundle exporter.
 
 Opt-in post-delivery tool: reads `05_最终交付/markdown-with-picture/<book>.md`
-(Single Source of Truth) and emits a clean, zero-CSS, zero-framework bundle into
-`07_网页与知识库准备/<book-slug>/` (or a custom `--outdir`):
+(Single Source of Truth) and emits a clean, zero-CSS, zero-framework bundle.
 
-    <book-slug>/
-    ├── manifest.json          # Compact metadata, stats, nested TOC, chapters, assets w/ dimensions
-    ├── full.md                # Standard CommonMark/GFM + YAML Frontmatter + <!-- page:N --> + callouts
-    ├── chapters/              # H1-sliced Markdown chapters (with prev/next frontmatter & ../image/ links)
-    │   ├── 01-chapter.md
-    │   └── ...
-    ├── image/                 # Pure lowercase ASCII hyphenated assets (SVG viewBox & dark-mode checked)
-    └── search_index.json      # Optional (--include-search-index): stripped plain_text for custom search
+Single-book layout (flat, the extra `<book-slug>/` wrapper is dropped):
+
+    07_网页与知识库准备/
+    ├── md/
+    │   ├── chapters/*.md      # only chapter-split Markdown; images use ../image/...
+    │   └── image/             # all-ASCII lowercase assets (front-matter covers included)
+    └── json/
+        ├── manifest.json      # points to ../md/chapters, ../md/image/, structured_content.json,
+        │                      # search_index.json, and records downstream_docx
+        ├── structured_content.json
+        └── search_index.json  # optional (--include-search-index)
+
+Multi-book collections may nest each book under an explicit `--subdir <slug>/`
+(i.e. `07_网页与知识库准备/<slug>/md|json`) while a lone book stays flat.
+
+`full.md` is never emitted: the only whole-book readable Markdown lives at
+`05_最终交付/markdown-with-picture/<book>.md`; chapter-split Markdown plus the
+structured JSON are the sole inputs for knowledge-base use and Word (.docx)
+downstream builds. The Word deliverable always lands at
+`05_最终交付/<book>.docx` and is built only after 07_ exists.
 """
 from __future__ import annotations
 
@@ -41,6 +52,9 @@ from _markdown import (
 
 ASCII_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 ASCII_ASSET_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+
+MANAGED_ENTRIES = ("md", "json")
+LEGACY_ENTRIES = ("full.md", "chapters", "image", "manifest.json", "search_index.json", "structured_content.json")
 
 
 def slugify_ascii(text: str, fallback_prefix: str = "item") -> str:
@@ -296,13 +310,77 @@ def build_toc_and_sections(chapters: list[dict]) -> tuple[list[dict], list[dict]
     return toc_tree, sections
 
 
-def validate_export_paths(out_root: Path, md_src: Path, src_img_dir: Path, project_root: Path | None, slug: str) -> tuple[Path, Path, Path]:
+def build_structured_content(chapters: list[dict], sections: list[dict], *,
+                             slug: str, book_title: str, subject: str, tags: list[str],
+                             source_type: str | None, page_count: int | None,
+                             verified_badge: str, stats: dict, updated_at: str) -> dict:
+    """Emit a framework-agnostic structured representation of the whole book.
+
+    Generated purely from the delivered Markdown so downstream Word / knowledge-base
+    consumers can rebuild chapter text, headings and page ranges without the
+    print-compilation sources. This is not the `01_工程/` skeleton JSON.
+    """
+    by_chapter: dict[str, list[dict]] = {}
+    for sec in sections:
+        by_chapter.setdefault(sec["chapter_id"], []).append(sec)
+    chapter_blocks: list[dict] = []
+    for ch in chapters:
+        chapter_blocks.append({
+            "id": ch["id"],
+            "order": ch["order"],
+            "title": ch["title"],
+            "file": ch["file"],
+            "page_range": ch["page_range"],
+            "sections": [
+                {
+                    "id": sec["id"],
+                    "title": sec["title"],
+                    "file": sec["file"],
+                    "page_range": sec["page_range"],
+                    "has_math": sec["has_math"],
+                    "plain_text": sec["plain_text"],
+                }
+                for sec in by_chapter.get(ch["id"], [])
+            ],
+        })
+    return {
+        "schema_version": "1.0",
+        "format": "scan-doc-reflow-structured-content",
+        "generated_at": updated_at,
+        "book": {
+            "slug": slug,
+            "title": book_title,
+            "subject": subject,
+            "tags": tags,
+            "source_type": source_type,
+            "page_count": page_count,
+            "verified_badge": verified_badge,
+        },
+        "stats": stats,
+        "chapters": chapter_blocks,
+    }
+
+
+def _bundle_targets(out_root: Path) -> list[Path]:
+    return [
+        out_root,
+        out_root / "md",
+        out_root / "md" / "chapters",
+        out_root / "md" / "image",
+        out_root / "json",
+        out_root / "json" / "manifest.json",
+        out_root / "json" / "structured_content.json",
+        out_root / "json" / "search_index.json",
+    ]
+
+
+def validate_export_paths(out_root: Path, md_src: Path, src_img_dir: Path,
+                          project_root: Path | None, intended: Path | None) -> Path:
     """Resolve every managed target before writes, staging, moves or deletion."""
     out_root, md_src, src_img_dir = out_root.resolve(), md_src.resolve(), src_img_dir.resolve()
     project_root = project_root.resolve() if project_root else None
-    targets = [out_root, out_root / "chapters", out_root / "image", *[out_root / name for name in ("full.md", "manifest.json", "search_index.json")]]
+    targets = _bundle_targets(out_root)
     protected = [md_src, md_src.parent, src_img_dir]
-    intended = project_root / "07_网页与知识库准备" / slug if project_root else None
     for target in targets:
         resolved = target.resolve()
         if target != resolved:
@@ -310,32 +388,36 @@ def validate_export_paths(out_root: Path, md_src: Path, src_img_dir: Path, proje
         for source in protected:
             if resolved == source or resolved.is_relative_to(source) or source.is_relative_to(resolved):
                 raise ValueError(f"Unsafe web output path overlap: {resolved} overlaps input {source}")
-        if project_root and (resolved.is_relative_to(project_root) or project_root.is_relative_to(resolved)) and out_root != intended:
-            raise ValueError(f"Unsafe web output path overlap with project: {resolved}; use {intended} or a separate directory")
+        if project_root and (resolved.is_relative_to(project_root) or project_root.is_relative_to(resolved)):
+            if intended is None or resolved != intended.resolve() and not resolved.is_relative_to(intended.resolve()):
+                raise ValueError(f"Unsafe web output path overlap with project: {resolved}; use {intended} or a separate directory")
     if out_root.exists() and not out_root.is_dir():
         raise ValueError(f"Web output must be a directory: {out_root}")
-    return out_root, targets[1], targets[2]
+    return out_root
 
 
 def publish_web_bundle(stage: Path, out_root: Path) -> None:
-    """Publish managed entries after a complete build, rolling back move failures.
+    """Publish managed `md/` and `json/` after a complete build, rolling back move failures.
 
-    Existing unrelated files remain in place. The caller rechecks path safety
-    immediately before this function; backups stay in the checked staging area.
+    Legacy v1.3.0 top-level bundle entries (`full.md`, `chapters/`, `image/`,
+    `manifest.json`, `search_index.json`, `structured_content.json`) are retired
+    into the backup so an upgrade cannot leave a stale `full.md` behind. Other
+    unrelated files in `out_root` remain untouched.
     """
-    managed = ("chapters", "image", "full.md", "manifest.json", "search_index.json")
     backup = stage / "previous"
     backup.mkdir()
     out_root.mkdir(parents=True, exist_ok=True)
-    saved, installed = [], []
+    saved: list[str] = []
+    installed: list[str] = []
     try:
-        for name in managed:
+        for name in (*MANAGED_ENTRIES, *LEGACY_ENTRIES):
             target = out_root / name
             if target.exists() or target.is_symlink():
                 target.replace(backup / name)
                 saved.append(name)
+        for name in MANAGED_ENTRIES:
             if (stage / name).exists():
-                (stage / name).replace(target)
+                (stage / name).replace(out_root / name)
                 installed.append(name)
     except Exception:
         for name in reversed(installed):
@@ -349,11 +431,12 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Export framework-agnostic web / knowledge-base Markdown bundle.")
     ap.add_argument("--project", default=None, help="Project root directory (auto-locates 05_最终交付/markdown-with-picture)")
     ap.add_argument("--md", default=None, help="Explicit source Markdown path (overrides --project auto-discovery)")
-    ap.add_argument("--slug", default=None, help="Pure ASCII lowercase book slug (e.g. data-structures-notes)")
-    ap.add_argument("--outdir", default=None, help="Target output dir (defaults to <project>/07_网页与知识库准备/<slug>)")
+    ap.add_argument("--slug", default=None, help="Pure ASCII lowercase book slug recorded in the manifest")
+    ap.add_argument("--subdir", default=None, help="Optional ASCII subdirectory for multi-book collections (07_网页与知识库准备/<subdir>/)")
+    ap.add_argument("--outdir", default=None, help="Explicit bundle root (defaults to <project>/07_网页与知识库准备 flat)")
     ap.add_argument("--subject", default=None, help="Optional subject category (e.g. 计算机基础)")
     ap.add_argument("--tags", default="", help="Optional comma-separated tags")
-    ap.add_argument("--include-search-index", action="store_true", help="Also emit standalone search_index.json with stripped plain_text")
+    ap.add_argument("--include-search-index", action="store_true", help="Also emit json/search_index.json with stripped plain_text")
     args = ap.parse_args()
 
     if not args.project and not args.md:
@@ -402,15 +485,23 @@ def main() -> int:
     else:
         slug = slugify_ascii(book_title, fallback_prefix="book")
 
+    subdir = (args.subdir or "").strip().lower().strip("/")
+    if subdir and not ASCII_SLUG_RE.match(subdir):
+        sys.exit(f"[ERROR] --subdir must be pure ASCII lowercase letters/digits/hyphens: {subdir}")
+
     if args.outdir:
         out_root = Path(args.outdir).resolve()
+        intended = None
     elif project_root:
-        out_root = project_root / "07_网页与知识库准备" / slug
+        base = project_root / "07_网页与知识库准备"
+        out_root = (base / subdir) if subdir else base
+        intended = out_root
     else:
         out_root = md_src.parent.parent / f"web-ready-{slug}"
+        intended = None
 
     try:
-        out_root, _, _ = validate_export_paths(out_root, md_src, src_img_dir, project_root, slug)
+        out_root = validate_export_paths(out_root, md_src, src_img_dir, project_root, intended)
     except ValueError as exc:
         sys.exit(f"[ERROR] {exc}")
 
@@ -435,18 +526,22 @@ def main() -> int:
 
     out_root.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f".{slug}-staging-", dir=out_root.parent) as tmp:
-        summary = write_web_bundle(Path(tmp), md_body, references, ref_info, source_files, slug, book_title, source_type, page_count, verified_badge, katex_warnings, args)
-        validate_export_paths(out_root, md_src, src_img_dir, project_root, slug)
+        summary = write_web_bundle(Path(tmp), md_body, references, ref_info, source_files, slug, book_title,
+                                   source_type, page_count, verified_badge, katex_warnings, args, project_root)
+        validate_export_paths(out_root, md_src, src_img_dir, project_root, intended)
         publish_web_bundle(Path(tmp), out_root)
     summary["outdir"] = str(out_root)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 
 
-def write_web_bundle(out_root, md_body, references, ref_info, source_files, slug, book_title, source_type, page_count, verified_badge, katex_warnings, args):
-    chapters_dir, out_img_dir = out_root / "chapters", out_root / "image"
-    chapters_dir.mkdir()
-    out_img_dir.mkdir()
+def write_web_bundle(stage_root, md_body, references, ref_info, source_files, slug, book_title,
+                     source_type, page_count, verified_badge, katex_warnings, args, project_root):
+    md_root, json_root = stage_root / "md", stage_root / "json"
+    chapters_dir, out_img_dir = md_root / "chapters", md_root / "image"
+    json_root.mkdir()
+    chapters_dir.mkdir(parents=True)
+    out_img_dir.mkdir(parents=True)
     used_names: set[str] = set()
     rename_map: dict[str, str] = {}
     assets_meta: list[dict] = []
@@ -479,22 +574,8 @@ def write_web_bundle(out_root, md_body, references, ref_info, source_files, slug
     tags = [t.strip() for t in args.tags.split(",") if t.strip()]
     updated_at = now_iso()
 
-    # Write full.md with universal YAML frontmatter
-    full_fm = build_frontmatter({
-        "slug": slug,
-        "title": book_title,
-        "subject": args.subject,
-        "tags": tags,
-        "source_type": source_type,
-        "page_count": page_count,
-        "verified_badge": verified_badge,
-        "updated_at": updated_at,
-    })
-    (out_root / "full.md").write_text(full_fm + md_body, encoding="utf-8")
-
-    # Slice into chapters/*.md with ../image/ links and prev/next frontmatter
+    # Slice into md/chapters/*.md with ../image/ links and prev/next frontmatter
     raw_chapters = slice_chapters(md_body)
-    chapters_meta: list[dict] = []
     for idx, ch in enumerate(raw_chapters, 1):
         ch_slug = slugify_ascii(ch["title"], fallback_prefix=f"part-{idx:02d}")
         fname = f"{idx:02d}-{ch_slug}.md"
@@ -503,6 +584,7 @@ def write_web_bundle(out_root, md_body, references, ref_info, source_files, slug
         ch["file"] = f"chapters/{fname}"
         ch["page_range"] = extract_page_range(ch["content"])
 
+    chapters_meta: list[dict] = []
     for idx, ch in enumerate(raw_chapters):
         prev_file = raw_chapters[idx - 1]["file"] if idx > 0 else None
         next_file = raw_chapters[idx + 1]["file"] if idx + 1 < len(raw_chapters) else None
@@ -515,9 +597,9 @@ def write_web_bundle(out_root, md_body, references, ref_info, source_files, slug
             "prev": prev_file,
             "next": next_file,
         })
-        # Adjust image links from image/... -> ../image/... for chapter files inside chapters/
+        # Adjust image links from image/... -> ../image/... for chapter files inside md/chapters/
         ch_body = rewrite_images(ch["content"], markdown_images(ch["content"]), lambda ref: "../" + ref.target)
-        (out_root / ch["file"]).write_text(ch_fm + ch_body, encoding="utf-8")
+        (chapters_dir / Path(ch["file"]).name).write_text(ch_fm + ch_body, encoding="utf-8")
         chapters_meta.append({
             "id": ch["id"],
             "order": ch["order"],
@@ -532,9 +614,25 @@ def write_web_bundle(out_root, md_body, references, ref_info, source_files, slug
     char_count = len(re.sub(r"\s+", "", plain_all))
     math_count = len(re.findall(r"\$\$[\s\S]*?\$\$|(?<!\$)\$[^$\n]+?\$(?!\$)", md_body))
     est_read_min = max(1, round(char_count / 450))
+    stats = {
+        "char_count": char_count,
+        "math_count": math_count,
+        "figure_count": len(assets_meta),
+        "chapter_count": len(chapters_meta),
+        "estimated_read_min": est_read_min,
+    }
+
+    # downstream_docx: canonical Word deliverable lives beside the print PDF.
+    downstream_docx_path = (f"05_最终交付/{book_title}.docx" if project_root else f"{book_title}.docx")
+    downstream_docx = {
+        "path": downstream_docx_path,
+        "built_from": ["md/chapters", "json/structured_content.json", "md/image"],
+        "status": "not_built",
+        "note": "Build Word only after 07_ is complete; it consumes chapter Markdown + structured_content.json + image.",
+    }
 
     manifest = {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "format": "framework-agnostic-markdown-bundle",
         "book": {
             "slug": slug,
@@ -546,19 +644,14 @@ def write_web_bundle(out_root, md_body, references, ref_info, source_files, slug
             "verified_badge": verified_badge,
             "updated_at": updated_at,
         },
-        "stats": {
-            "char_count": char_count,
-            "math_count": math_count,
-            "figure_count": len(assets_meta),
-            "chapter_count": len(chapters_meta),
-            "estimated_read_min": est_read_min,
-        },
+        "stats": stats,
         "files": {
-            "full_md": "full.md",
-            "chapters_dir": "chapters",
-            "image_dir": "image" if assets_meta else None,
+            "chapters_dir": "../md/chapters",
+            "image_dir": "../md/image" if assets_meta else None,
+            "structured_content": "structured_content.json",
             "search_index": "search_index.json" if args.include_search_index else None,
         },
+        "downstream_docx": downstream_docx,
         "chapters": chapters_meta,
         "toc": toc_tree,
         "assets": assets_meta,
@@ -567,10 +660,18 @@ def write_web_bundle(out_root, md_body, references, ref_info, source_files, slug
             "svg_dark_mode_warnings": svg_dark_warnings,
         },
     }
-    (out_root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (json_root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    structured = build_structured_content(
+        raw_chapters, sections, slug=slug, book_title=book_title, subject=args.subject,
+        tags=tags, source_type=source_type, page_count=page_count,
+        verified_badge=verified_badge, stats=stats, updated_at=updated_at,
+    )
+    (json_root / "structured_content.json").write_text(
+        json.dumps(structured, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     if args.include_search_index:
-        (out_root / "search_index.json").write_text(
+        (json_root / "search_index.json").write_text(
             json.dumps({"schema_version": "1.0", "book_slug": slug, "sections": sections}, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
@@ -578,10 +679,10 @@ def write_web_bundle(out_root, md_body, references, ref_info, source_files, slug
     return {
         "status": "ok",
         "slug": slug,
-        "outdir": str(out_root),
         "chapters": len(chapters_meta),
         "assets": len(assets_meta),
         "search_index_generated": bool(args.include_search_index),
+        "structured_content_generated": True,
         "katex_warnings": len(katex_warnings),
         "svg_dark_mode_warnings": len(svg_dark_warnings),
     }

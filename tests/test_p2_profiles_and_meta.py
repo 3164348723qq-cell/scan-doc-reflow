@@ -279,22 +279,23 @@ class MetadataTests(WorkspaceCase):
         pm.parent.mkdir(parents=True)
         pm.write_text(json.dumps({"book": {"basename": "Notes"}, "route": {"delivery_cross_verify_badge": "已通过异源校验"}}), encoding="utf-8-sig")
         md = project / "05_最终交付/markdown-with-picture/Notes.md"
-        out = project / "07_网页与知识库准备/notes"
+        out = project / "07_网页与知识库准备"
+        badge = lambda: json.loads(read_utf8(out / "json" / "manifest.json"))["book"]["verified_badge"]
         result = self.cli("export_web_ready.py", "--project", project, "--slug", "notes")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('verified_badge: "待核验"', read_utf8(out / "full.md"))
+        self.assertEqual(badge(), "待核验")
         structured_path = project / "05_最终交付/Notes.json"
         data = json.loads(read_utf8(structured_path))
         data["meta"]["badge"] = "Reviewed with provenance"
         structured_path.write_text(json.dumps(data), encoding="utf-8")
         result = self.cli("export_web_ready.py", "--project", project, "--slug", "notes")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('verified_badge: "Reviewed with provenance"', read_utf8(out / "full.md"))
+        self.assertEqual(badge(), "Reviewed with provenance")
         with md.open("a", encoding="utf-8") as stream:
             stream.write("\nChanged source\n")
         result = self.cli("export_web_ready.py", "--project", project, "--slug", "notes")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('verified_badge: "待核验"', read_utf8(out / "full.md"))
+        self.assertEqual(badge(), "待核验")
 
 
 class WorkbenchFreshnessTests(WorkspaceCase):
@@ -471,7 +472,9 @@ class EncodingTests(WorkspaceCase):
         out = self.root / "web"
         result = self.cli("export_web_ready.py", "--md", md, "--slug", "notes", "--outdir", out)
         self.assertEqual(result.returncode, 0, result.stderr)
-        result_text = read_utf8(out / "full.md")
+        chapters = sorted((out / "md" / "chapters").glob("*.md"))
+        self.assertTrue(chapters)
+        result_text = "\n".join(read_utf8(p) for p in chapters)
         self.assertNotIn("private:", result_text)
         self.assertNotIn("\ufeff", result_text)
         self.assertIn("正文𠀀", result_text)

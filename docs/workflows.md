@@ -62,10 +62,10 @@ flowchart TD
     Package -->|"检查状态与证据"| Report(["完成默认交付：如实报告 PDF+纯净 MD、pass/warn + 耗时 + 已测额度/Token；询问 07 数据包或 Word"])
     Report --> Ask{"用户需要 07 或 Word？"}
     Ask -->|"否"| Done(["结束"])
-    Ask -->|"网页 / 知识库"| Export07["生成 07_网页与知识库准备/book-slug/：manifest / full.md / chapters / 完整 structured_content.json / image"]
+    Ask -->|"网页 / 知识库"| Export07["生成 07_网页与知识库准备/（单书扁平/多书 --subdir）：md/chapters + md/image + json/manifest + json/structured_content + json/search_index（无 full.md）"]
     Ask -->|"Word：必须先强制告知 07 前置"| Export07
     Export07 -->|"仅网页 / 知识库"| Done
-    Export07 -->|"用户要求 Word"| WordBuild["仅从 07 章节纯净 MD + 完整结构化 JSON + image 构建 DOCX，并执行 4 级 Word QA"]
+    Export07 -->|"用户要求 Word"| WordBuild["仅从 07 的 md/chapters + structured_content.json + md/image 构建 DOCX，成品落盘 05_最终交付/<项目名>.docx，并执行 4 级 Word QA"]
     WordBuild --> Done
 
     style U1 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
@@ -127,10 +127,10 @@ flowchart TD
     Package -->|"检查状态与证据"| Report(["完成默认交付：如实报告 PDF+纯净 MD、pass/warn + 耗时 + 本地 Token（无云端额度）；询问 07 数据包或 Word"])
     Report --> Ask{"用户需要 07 或 Word？"}
     Ask -->|"否"| Done(["结束"])
-    Ask -->|"网页 / 知识库"| Export07["生成 07_网页与知识库准备/book-slug/：manifest / full.md / chapters / 完整 structured_content.json / image"]
+    Ask -->|"网页 / 知识库"| Export07["生成 07_网页与知识库准备/（单书扁平/多书 --subdir）：md/chapters + md/image + json/manifest + json/structured_content + json/search_index（无 full.md）"]
     Ask -->|"Word：必须先强制告知 07 前置"| Export07
     Export07 -->|"仅网页 / 知识库"| Done
-    Export07 -->|"用户要求 Word"| WordBuild["仅从 07 章节纯净 MD + 完整结构化 JSON + image 构建 DOCX，并执行 4 级 Word QA"]
+    Export07 -->|"用户要求 Word"| WordBuild["仅从 07 的 md/chapters + structured_content.json + md/image 构建 DOCX，成品落盘 05_最终交付/<项目名>.docx，并执行 4 级 Word QA"]
     WordBuild --> Done
 
     style U1 fill:#fff7ed,stroke:#ea580c,stroke-width:2px,color:#9a3412
@@ -148,6 +148,6 @@ flowchart TD
 
 使用 [参考中的四步命令](../skills/scan-doc-reflow/references/build-and-qa.md#构建--内容审计--打包--验收)：构建器写 `--qa-out .../build_qa.json`，内容审计写 `--out .../content_audit.json`，打包器读取两者，最后交付验证检查全覆盖哈希、QA 绑定与 `05_最终交付/` 纯净度。默认门禁只针对打印 PDF、纯净可读 Markdown 及 `01_工程/` 打印中间层；`05_` 出现骨架 JSON、打印编译 Markdown、HTML 或 `.docx` 均不符合 1.3.0 交付契约。`fail` 阻断；`warn` 是提示，`degraded` 表示能力降级，`not_run` 表示分项未执行。
 
-`07_` 的常规网页/知识库导出按需执行；只有用户请求 Word 时才进入下游 Word 构建与 4 级 QA（静态 XML + Word / WPS / LibreOffice 静默渲染）。无已安装 Office 渲染器记 `degraded`，已安装引擎全部渲染失败记 `fail`，未请求或未执行记 `not_run`；这些状态不改变默认 `05_最终交付/` 不构建 `.docx` 的契约。
+`07_` 的常规网页/知识库导出按需执行；只有用户请求 Word 时才进入下游 Word 构建与 4 级 QA（静态 XML + Word / WPS / LibreOffice 静默渲染）。无已安装 Office 渲染器记 `degraded`，已安装引擎全部渲染失败记 `fail`，未请求或未执行记 `not_run`。默认（未请求 Word）`05_最终交付/` 不构建 `.docx`；一旦请求 Word，成品 `<项目名>.docx` 统一落盘 `05_最终交付/`（仍严格从 `07_` 下游构建）。
 
 异源徽章依据 `--verification-json` 的实际范围和干净交付 Markdown／书名／版本绑定；只抽检的证据标为异源抽检，无证据为待核验。历史样页接入需要有效绑定或带原因的显式覆盖，原图缓存失配会从锁定 PDF 重渲染。显示日期由 `--date` / meta-json 提供，实际构建时间只记录在审计时间戳中；现有脚本的契约迁移兼容细节以 [build-and-qa.md](../skills/scan-doc-reflow/references/build-and-qa.md) 与 [p1-reliability.md](p1-reliability.md) 为准。
