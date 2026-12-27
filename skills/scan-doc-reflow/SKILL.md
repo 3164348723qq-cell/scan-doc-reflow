@@ -104,3 +104,10 @@ description: >-
 - **内联样式边界**：`vt.`/`vi.` 不得跨标签劈开，`<strong>` 词尾不得被空格切分（如 `hug ging`），斜体 `example-en` 不得吞掉 `【词组】`/`[口]` 的左方括号；`audit_deliverables.py --layout multi-column|card` 把双栏/卡片的结构与线性覆盖检查降级为 `warn` 并提示人工看版，默认单栏仍严格。
 - **对称页边距与索引重建**：取消奇偶镜像偏移时验收 `|L-R|` 对称差与 0.0° 文本倾角；坏损原书多栏索引禁止照搬 OCR，改由清洗后真实词条 + 重排后真实页码程序化重建（单词左对齐、点线引导、页码右对齐）。
 - **诚实口径与云端避坑**：`source_defects.json` 的 `count=0` 仅表示未登记原书自身模糊/涂改/残缺，**不代表全书零 OCR 瑕疵**；SoMark/SoPDF 必须 `output_formats=markdown,json`（`zip+markdown` 报 `code=1105`），安全分片 `<300 页 / <200 MB`；音标禁用 `open-dict-data/ipa-dict/en_UK.txt`，改用 ECDICT 类权威英音并清洗条目内嵌反斜杠。
+
+## 四书 408 重排避坑硬规范（1.5.0 实战沉淀）
+
+- **跨页方向、表格与公式门禁**：SoMark `text_cross_page` 多数打在**段首块**而非续接块，合并前必按 `source_ref` 排先后且答案标号不跨页合并；`audit_deliverables.py` 现已默认启用 `html_table_dollars` 检查（拦截 raw HTML `<table>` 内未解析的 `$...$`，Hex/ASCII 转储表须按字节反核 ASCII 列）；OCR 常见退化 `\uwave`/`\overrightarrow` 失衡/`\\\hline`/闭合 `$` 紧跟数字/`$$` 误包 `> [!tip]` 一律回改源构建器，合法 `$`（如 `int $0x80`）显式入白名单。
+- **重复图注与 Pandoc 语法防撞**：`![alt](image/...)` 已被 Pandoc 渲染为 `<figcaption>`，**严禁**再额外输出独立斜体/加粗 `*{caption}*`（`_markdown.duplicate_caption_advisories` 现已覆盖 `*...*`/`**...**` 包裹图注）；组装期须还原 `NN\. D`、保护行首 `N) `/`+ ` 与公式外 `<协议>`/`<CRLF>` 尖括号（否则 DOCX 静默丢弃），并拆开句末标点+单换行粘连段落。
+- **SVG / HTML+CSS 重绘与 DOCX 栅格化**：`audit_deliverables.py` 支持 `--svg-dir`（并在 `--md` 引用本地 `.svg` 时自动触发 `svg_compatibility`）：禁用 `<marker>`/`<pattern>`/`<script>`（改显式 `<polygon>` 箭头与 `<line>`/`<path>`）、避免全画布白底 `<rect>`、慎用 `stroke-dasharray`（PyMuPDF 可能忽略，跨渲染器虚线改显式分段 `<path>`）；复杂 `<tspan>` 易偏移，建议拆独立 `<text>`；HTML+CSS 透明框图 2× CDP 裁剪后必查宽高是否贴近视口上限；Word `.docx` 一律嵌入 Chromium 2× 栅格化 PNG，严禁直接塞原始 SVG。
+- **工程脚本、目录与收尾清理**：自定义 `copy_katex` 须短路 `src.resolve() == dst.resolve()` 防 `SameFileError`；Windows 字体内联显式映射 `.woff2`→`font/woff2`；自动 TOC 二级标题按 `^\d+\.\d+\s+` 过滤防杂项溢出单页，系列书满版封面独立渲染 `@page :first { margin: 0 }` PDF 后替换第 0 页；并行重绘按 disjoint `tasks_*`/`done_*` + `resume_checkpoint.json`（统一键名 `orig_file`）管理断点；收尾可按白名单清理切页 PNG、分片副本 PDF、`_docx_work`、`__pycache__`、`print_stage.html` 与过期抽检图，但**必须保留** `00_原始扫描件/`、`03_云端原始产物_*/` 及共用 `_unified_cover_*.pdf`。原书疑似印刷瑕疵默认忠实保留并单列说明。

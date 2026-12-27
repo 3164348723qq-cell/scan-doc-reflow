@@ -115,6 +115,121 @@ def _latex_residue_check(reference_md: str) -> dict:
     return {"status": "fail" if hits else "pass", "count": len(hits), "hits": hits}
 
 
+_RAW_HTML_TABLE_RE = re.compile(r"<table\b[^>]*>.*?</table>", re.I | re.S)
+_HTML_TABLE_DOLLAR_PAIR_RE = re.compile(r"(?<!\\)\$[^$\n<>]{1,120}(?<!\\)\$")
+_FENCED_CODE_RE = re.compile(r"(?ms)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\1[ \t]*(?:\n|$)")
+
+
+def scan_html_table_dollars(text: str) -> list[dict]:
+    """Detect unparsed `$...$` math or paired stray `$` inside raw HTML `<table>` blocks.
+
+    Pandoc passes raw HTML `<table>...</table>` through verbatim without parsing
+    LaTeX `$...$` math inside `<td>`/`<th>`, so PDF/HTML builds can silently leak
+    literal `$` even when separate DOCX table parsers report `literal_dollar == 0`.
+    Single currency symbols (`<td>$100</td>`) and escaped `\\$` are ignored.
+    """
+    # Mask fenced code blocks independently so an earlier unpaired `$` price
+    # cannot swallow an opening fence and expose HTML examples inside code.
+    masked = _FENCED_CODE_RE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
+    hits: list[dict] = []
+    for table_match in _RAW_HTML_TABLE_RE.finditer(masked):
+        t_start = table_match.start()
+        block = table_match.group(0)
+        for dm in _HTML_TABLE_DOLLAR_PAIR_RE.finditer(block):
+            abs_pos = t_start + dm.start()
+            line_start = text.rfind("\n", 0, abs_pos) + 1
+            line_end = text.find("\n", abs_pos)
+            hits.append({
+                "line": text.count("\n", 0, abs_pos) + 1,
+                "token": text[abs_pos: abs_pos + len(dm.group(0))],
+                "issue": "unparsed_dollar_in_html_table",
+                "excerpt": text[line_start: line_end if line_end >= 0 else len(text)][:120],
+            })
+    return hits
+
+
+def _local_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1].lower()
+
+
+def _parse_svg_len(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    m = re.match(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(?:px)?\s*$", raw, re.I)
+    return float(m.group(1)) if m else None
+
+
+def _is_white_fill(raw: str | None) -> bool:
+    if not raw:
+        return False
+    val = raw.strip().lower().replace(" ", "")
+    return val in {"#fff", "#ffffff", "white", "rgb(255,255,255)"}
+
+
+def _is_full_canvas_rect(elem: ET.Element, vb_w: float | None, vb_h: float | None) -> bool:
+    w_raw = (elem.get("width") or "").strip()
+    h_raw = (elem.get("height") or "").strip()
+    if w_raw == "100%" and h_raw == "100%":
+        return True
+    if not vb_w or not vb_h:
+        return False
+    w = _parse_svg_len(w_raw)
+    h = _parse_svg_len(h_raw)
+    return bool(w and h and w >= 0.9 * vb_w and h >= 0.9 * vb_h)
+
+
+def scan_svg_compatibility(
+    svg_paths: list[Path],
+) -> dict:
+    """Check SVG assets for cross-renderer (Chromium / PyMuPDF / Word) hazards.
+
+    - Errors (`fail`): invalid XML, `<marker>`, `<pattern>`, `<script>`.
+    - Warnings (`warn`): full-canvas opaque white `<rect>`, `stroke-dasharray`.
+    """
+    errors: list[dict] = []
+    warnings: list[dict] = []
+    checked = 0
+    for svg_path in svg_paths:
+        if not svg_path.is_file():
+            continue
+        checked += 1
+        try:
+            root = ET.parse(svg_path).getroot()
+        except ET.ParseError as exc:
+            errors.append({"file": svg_path.name, "issue": "invalid_xml", "detail": str(exc)})
+            continue
+        vb_w = _parse_svg_len(root.get("width"))
+        vb_h = _parse_svg_len(root.get("height"))
+        vb = root.get("viewBox") or ""
+        parts = re.split(r"[\s,]+", vb.strip())
+        if len(parts) == 4:
+            try:
+                vb_w = float(parts[2])
+                vb_h = float(parts[3])
+            except ValueError:
+                pass
+        has_dasharray = False
+        for elem in root.iter():
+            tag = _local_tag(elem.tag)
+            if tag in {"marker", "pattern", "script"}:
+                errors.append({"file": svg_path.name, "issue": f"forbidden_svg_tag:{tag}"})
+            style = elem.get("style") or ""
+            if "stroke-dasharray" in elem.attrib or "stroke-dasharray" in style.lower():
+                has_dasharray = True
+            if tag == "rect":
+                fill = elem.get("fill")
+                if not fill and "fill:" in style.lower():
+                    fm = re.search(r"fill\s*:\s*([^;]+)", style, re.I)
+                    fill = fm.group(1) if fm else None
+                opacity = (elem.get("fill-opacity") or elem.get("opacity") or "1").strip()
+                if _is_white_fill(fill) and opacity != "0" and _is_full_canvas_rect(elem, vb_w, vb_h):
+                    warnings.append({"file": svg_path.name, "issue": "full_canvas_white_rect"})
+        if has_dasharray:
+            warnings.append({"file": svg_path.name, "issue": "stroke_dasharray_pymupdf_risk"})
+    status = "fail" if errors else "warn" if warnings else "pass" if checked else "not_run"
+    return {"status": status, "checked": checked, "errors": errors, "warnings": warnings}
+
+
 class _HTMLTables(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -783,7 +898,8 @@ def audit_deliverables(md: Path, *, pdf: Path | None = None, docx: Path | None =
                        text: Path | None = None, html: Path | None = None,
                        profile: str = "default", check_numbering: bool = False,
                        binding_base: Path | None = None, check_duplicate_captions: bool = False,
-                       figure_metadata=None, layout: str = "single-column") -> dict:
+                       figure_metadata=None, layout: str = "single-column",
+                       svg_dir: Path | None = None) -> dict:
     reference = strip_frontmatter(read_utf8(md))
     units, expected_tables = markdown_content(reference)
     base = binding_base or md.parent
@@ -831,6 +947,25 @@ def audit_deliverables(md: Path, *, pdf: Path | None = None, docx: Path | None =
     if not (profile in {"exercise", "question-bank"} or check_numbering):
         checks["structure"] = {"status": "not_run", "note": "Opt in with --profile question-bank (legacy: exercise) or --check-numbering."}
     checks["latex_residue"] = _latex_residue_check(reference)
+    table_dollar_hits = scan_html_table_dollars(reference)
+    checks["html_table_dollars"] = {"status": "fail" if table_dollar_hits else "pass",
+                                    "count": len(table_dollar_hits), "hits": table_dollar_hits}
+    svg_candidates: list[Path] = []
+    seen_svgs: set[Path] = set()
+    if svg_dir is not None and svg_dir.is_dir():
+        for sp in sorted(svg_dir.glob("*.svg")):
+            rp = sp.resolve()
+            if rp not in seen_svgs:
+                seen_svgs.add(rp)
+                svg_candidates.append(sp)
+    for ref in markdown_images(reference):
+        if ref.target.lower().endswith(".svg") and not re.match(r"^(?:https?:|data:|//)", ref.target, re.I):
+            sp = (md.parent / unquote(ref.target)).resolve()
+            if sp.is_file() and sp not in seen_svgs:
+                seen_svgs.add(sp)
+                svg_candidates.append(sp)
+    if svg_candidates or svg_dir is not None:
+        checks["svg_compatibility"] = scan_svg_compatibility(svg_candidates)
     # Dual-column vocabulary books / card layouts cannot be compared by a single
     # linear text stream or per-table DOM. In those opt-in modes the structural
     # checks are advisory (visually verifiable) instead of hard failures; the
@@ -857,6 +992,7 @@ def main() -> int:
     parser.add_argument("--check-numbering", action="store_true")
     parser.add_argument("--check-duplicate-captions", action="store_true")
     parser.add_argument("--figure-meta-json", type=Path)
+    parser.add_argument("--svg-dir", type=Path, help="Optional SVG directory to scan for forbidden tags (<marker>/<pattern>/<script>), white backgrounds, and stroke-dasharray.")
     parser.add_argument("--layout", choices=("single-column", "multi-column", "card"), default="single-column",
                         help="Set multi-column/card for vocabulary books and card layouts: structural coverage/table checks report warn (verify visually) instead of hard fail.")
     parser.add_argument("--out", type=Path)
@@ -870,6 +1006,7 @@ def main() -> int:
                                 check_duplicate_captions=args.check_duplicate_captions,
                                 figure_metadata=json.loads(read_utf8(args.figure_meta_json)) if args.figure_meta_json else None,
                                 layout=args.layout,
+                                svg_dir=args.svg_dir,
                                 binding_base=args.out.resolve().parent if args.out else args.md.resolve().parent)
     serialized = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     if args.out:

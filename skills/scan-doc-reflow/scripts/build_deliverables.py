@@ -71,6 +71,8 @@ MIME_MAP = {
     ".webp": "image/webp",
     ".gif": "image/gif",
     ".bmp": "image/bmp",
+    ".woff2": "font/woff2",
+    ".woff": "font/woff",
 }
 
 CALLOUT_META = {

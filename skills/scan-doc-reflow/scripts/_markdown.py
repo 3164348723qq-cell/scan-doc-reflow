@@ -136,8 +136,9 @@ def question_bank_markdown(text: str, target: str) -> str:
 def duplicate_caption_advisories(text: str, metadata=None) -> list[dict]:
     """Report potential embedded/OCR duplicates; never remove or rewrite captions."""
     lines = mask_code_and_math(text).splitlines()
-    caption = re.compile(r"^\s*(?:图\s*|Fig(?:ure)?[.\s]*)(\d+(?:[-.．－]\d+)*)(?:\s|[:：、.]|$)", re.I)
-    key = lambda value: re.sub(r"\s+", "", value).casefold()
+    caption = re.compile(r"^\s*[*_]{0,2}(?:图\s*|Fig(?:ure)?[.\s]*)(\d+(?:[-.．－]\d+)*)(?:\s|[:：、.*_]|$)", re.I)
+    strip_emph = lambda value: re.sub(r"^[*_\s]+|[*_\s]+$", "", value)
+    key = lambda value: re.sub(r"\s+", "", strip_emph(value)).casefold()
     records = metadata.get("figures", []) if isinstance(metadata, dict) else metadata or []
     if not isinstance(records, list):
         raise ValueError("Figure metadata must be a list or an object with figures[]")

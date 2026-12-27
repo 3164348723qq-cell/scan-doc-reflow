@@ -2,6 +2,27 @@
 
 All notable changes to `scan-doc-reflow` are documented in this file.
 
+## [1.5.0] - 2026-12-27
+
+### Audit Gate & Script Hardening (from 4-Book 408 Reflow, ~1,824 pages)
+- Added `audit_deliverables.scan_html_table_dollars()` (`checks["html_table_dollars"]`): flags unparsed paired `$...$` math and OCR-stray paired `$` inside raw HTML `<table>...</table>` blocks (outside fenced code), which Pandoc passes through verbatim without parsing LaTeX (catching silent PDF/HTML leaks even when Word table parsers report `literal_dollar == 0`). Single currency prices (`$100`) and escaped `\$` are ignored.
+- Added `audit_deliverables.scan_svg_compatibility()` (`checks["svg_compatibility"]`, optional `--svg-dir`, auto-triggered when referenced `.svg` assets exist beside `--md`): rejects invalid XML and forbidden `<marker>`, `<pattern>`, `<script>` tags (`fail`), and warns on full-canvas opaque white `<rect>` backgrounds and `stroke-dasharray` (which PyMuPDF may ignore on preview/rasterization).
+- Fixed `_markdown.duplicate_caption_advisories()` to recognize emphasis-wrapped duplicate captions (`*图 1.3 ...*`, `**图 2.4 ...**`, `_..._`) beneath `![alt](image/...)` or adjacent lines, closing the gap that let 450+ duplicate italic captions slip past advisories across 4 books.
+- Added `".woff2": "font/woff2"` and `".woff": "font/woff"` to `build_deliverables.MIME_MAP` to avoid Windows registry `(None, None)` fallback to `application/octet-stream`.
+- Added `tests/test_v15_reflow_lessons.py` covering HTML-table `$` scanning, italic/bold duplicate captions, SVG compatibility hazards, integration gating, and font MIME mappings.
+
+### Documentation & Troubleshooting Rules (4-Book 408 Reflow Lessons)
+- Documented in `SKILL.md`, `references/build-and-qa.md`, and `references/route-a-cloud.md`:
+  - SoMark `text_cross_page` direction trap (103/104 marks attached to the opening block; always order pairs by `source_ref` and never merge answer labels across pages);
+  - Corrupted zero-byte `job_submit.json` recovery after crashes (delete chunk dir and resubmit to hit server cache);
+  - Archive directory `image/` vs `images/` discrepancy and avoiding double `clean_image()` brightening;
+  - Hex/ASCII dump table reverse-checking against raw bytes (catching OCR `$` border noise and `o`/`Q` → `O`);
+  - OCR LaTeX/callout degradation repairs (`\uwave`, unbalanced `\overrightarrow`, `\\\hline`, `\end{array}\\`, `$\underline{NN}$` / `$^{N}$` before digits, `$$`-wrapped `> [!tip]`, legitimate `int $0x80` allowlist);
+  - Pandoc 3.13 syntax traps (`NN\. D`, leading `N) `/`+ `, non-math `<CRLF>`/`<协议>` raw HTML stripping in DOCX, single-newline joined paragraphs, stray `(5)` blanks);
+  - SVG/HTML+CSS redraw compatibility rules, Chromium 2× rasterization for DOCX (never raw SVG), viewport clipping self-checks, and parallel `tasks_*`/`done_*` + `resume_checkpoint.json` (`orig_file` key) protocol;
+  - `shutil.copytree` same-directory `SameFileError` guard, explicit CLI metadata args, TOC `^\d+\.\d+\s+` filtering, standalone `@page :first { margin: 0 }` unified covers, packaging order, post-delivery cleanup allowlist (keeping `00_原始扫描件/`, `03_云端原始产物_*/`, `_unified_cover_*.pdf`), and faithful preservation of source-book print quirks.
+- Bumped `plugin.json` to `1.5.0`.
+
 ## [1.4.0] - 2026-12-20
 
 ### `07_` De-duplication & `.docx` Relocation (from 442-page full-book reflow)

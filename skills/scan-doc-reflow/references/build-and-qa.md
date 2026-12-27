@@ -180,6 +180,37 @@ python -B -X utf8 skills/scan-doc-reflow/scripts/build_defect_workbench.py --pro
 - 必须 `output_formats=markdown,json`；使用 `zip+markdown` 会报 `code=1105`。
 - 安全分片：单片 `<300 页` 且 `<200 MB`（实战 300 dpi JPEG、剥离损坏文字层），每片完成立即落盘并查 `/api/v1/usage`，失败先 `resume`，绝不重复提交已成功分片。
 
+## 四书 408 重排实战沉淀（1.5.0，源自 DS / CO / OS / NET 共 ~1,824 页）
+
+### HTML 表格未解析 `$` 与十六进制转储校验（P0）
+- Pandoc 对 Markdown 内的 raw HTML `<table>...</table>` 原样透传，**不解析** `<td>`/`<th>` 中的 LaTeX `$...$`，可能出现 Word 单独转换器报 `literal_dollar == 0` 而 PDF/HTML 实际漏出几十处 `$` 的盲区。`audit_deliverables.py` 现已默认启用 `checks["html_table_dollars"]`（忽略单个价格 `$100` 和转义 `\$`）；修复时将数学变量/幂次改写为 `<em>`/`<sup>` 或转为标准 GFM 表格。
+- 抓包 Hex/ASCII 转储表必须按十六进制字节值反核 ASCII 列，常见 OCR 误识为把表格竖线吃成 `$`、把 `0x6f` `o` 或 `0x51` `Q` 误识为 `O`。
+
+### OCR 公式退化、Callout 误包裹与合法 `$` 白名单（P0）
+- 组装脚本侧常见根因修复：`\uwave{…}` → `\underline{…}`、花括号失衡 `\overrightarrow` 还原、数组 `\\\hline` 补空格为 `\\ \hline`、`\end{array}\\` 尾随 `\\` 改 `\quad`、紧接数字的 `$\underline{00}$`/`$^{3}$` 改 `<u>`/Unicode 上标、结果数值收进公式内（避免 `$...=$0.0512ms` 触发 StarMath 失败）。
+- 若 `$$…$$` 误包裹 `> [!tip]` 等引用块，会导致 `[!tip]` 字面泄漏与异常 `$`，应先剥离非数学/引用块上的 `$$` 定界符并让显示公式 `$$` 独占行。
+- 汇编/命令行（如 `int $0x80`）或正文说明字符（如 `立即数前加 “$”`）属合法字面 `$`，应显式登记白名单，避免与未闭合公式混淆。
+
+### 重复斜体图注与 Pandoc 语法撞车（P0）
+- `![alt](image/...)` 会被 Pandoc 渲染成 `<figcaption>`，**严禁**在下方再重复输出独立斜体/加粗 `*{caption}*`（四书合计剔除 450+ 处）。`_markdown.duplicate_caption_advisories()` 现已兼容 `*...*`/`**...**`/`_..._` 包裹图注。
+- 组装期须还原被转义的答案标号点 `NN\. D` → `NN. D`；将行首 `N) ` 归一化为 `N）`、转义 `(N\)` 与 `\+ ` 防 Pandoc 误建列表；对公式外 `<CRLF>`/`<协议>`/`<邮箱>` 转义 `\<`（否则 DOCX 直接丢弃 raw HTML 尖括号块）；句末标点后紧跟单换行且下行非空时拆分段落；丢弃孤立纯数字 `(5)` 噪声块。
+
+### 矢量 SVG / HTML+CSS 重绘与 Word 栅格化兼容（P1）
+- `audit_deliverables.py` 新增 `scan_svg_compatibility()`（`--svg-dir` 可显式指定，且 `--md` 引用本地 `.svg` 时自动触发）：
+  - `fail`：非法 XML、禁用标签 `<marker>`（改显式 `<polygon>` 箭头）、`<pattern>`（改显式 `<line>`/`<path>`）、`<script>`；
+  - `warn`：全画布不透明白底 `<rect>`、`stroke-dasharray`（PyMuPDF 在部分预览/栅格化中忽略虚线；跨端一致虚线应改显式分段 `<path>`）。
+- 避免多 `<tspan>` 嵌套在 `text-anchor="end"`/`"middle"` 中，建议拆分为独立 `<text>` 或带底色药丸框防止重叠/裁边。
+- HTML+CSS 简单框图使用 `background: transparent` + `inline-block` + 2× Node CDP 截图 + Alpha 自动裁边，且**必做裁剪宽高 vs 视口上限检查**（逼近视口边缘即疑似截断）。
+- **Word `.docx` 禁直接嵌入原始 SVG**：统一经 Chromium CDP 栅格化为 2× PNG 后再嵌入，PDF/HTML 则保留纯矢量 `.svg` + HTML 2× PNG。
+
+### 并行重绘断点协议、工程脚本防坑与收尾瘦身（P2）
+- 大规模并行重绘按互不重叠的 `tasks_*.json` → `done_*.json` 分片并维护 `resume_checkpoint.json`，字段名统一使用 `orig_file`（避免混用 `orig_src`）；收尾校验须确认 ID 全覆盖、无重复、XML/HTML 合法且核对源 MD 图注误识（如 `OAM`→`QAM`、`ARO`→`ARQ`、空图注/合并图注）。
+- 自定义 `copy_katex` 须短路 `source.resolve() == destination.resolve()`，避免 `shutil.copytree(..., dirs_exist_ok=True)` 抛出 `SameFileError`；Windows `mimetypes` 默认不识别 `.woff2`，`build_deliverables.MIME_MAP` 现已显式补齐 `font/woff2` 与 `font/woff`。
+- 自动生成单页 TOC 时，二级标题建议按 `^\d+\.\d+\s+` 过滤以防杂项条目溢出；系列书统一封面建议独立渲染 `@page :first { margin: 0 }` 满版 PDF，再用 PyMuPDF 替换第 0 页。
+- 重建脚本必须显式传全 `--out-dir`、`--work-dir`（预先创建）、`--author`、`--subject`、`--date`、`--katex-source`；因 DOCX 构建可能回写旁侧 `format_qa.json` 且打包器会 `rmtree` 重建 `image/`，务必所有成品定稿后再打包。
+- 交付后瘦身仅按白名单清理可再生数据（如 `pages_300dpi`/`mb_image_pages`/`chunk*.pdf`/`_docx_work`/`__pycache__`/`print_stage.html`/过期预览图/已解压冗余 zip），**必须保留** `00_原始扫描件/`、`03_云端原始产物_*/` 及共用 `_unified_cover_*.pdf`。
+- 重绘发现原书疑似印刷差异时默认忠实按原书保留（不擅改考题数据），并在收尾报告单列说明。
+
 ## 分片页码与 BOM / Windows 编码
 
 云端客户端 `parse` / `resume` 的 `--start-page` 指定分片第 1 页对应的全局源页；`--page-map` 支持非连续页面和印刷页标签，优先于偏移。提交时保存映射，resume 默认复用；具体格式与片段组装见仓库 [docs/p1-reliability.md](../../../docs/p1-reliability.md)。它们属于 OCR 页码溯源参数，不是构建器的分页参数。

@@ -289,7 +289,11 @@ flowchart TD
 
 若用户提出需要 Word，**必须**先明确告知“需要先生成 `07_`，`07_` 完成后立即构建 `.docx`”，再先生成完整 `07_`；Word 仅消费 `07_` 的 `md/chapters/*.md`、`json/structured_content.json` 与 `md/image/`，不从打印编译 HTML/Markdown 重跑 Pandoc。Word 成品统一落盘 `05_最终交付/<项目名>.docx`，执行 Word XML 静态全检（`literal_dollar == 0`、`literal_frac == 0`、`empty_omml_slots == 0`、`raw_callout_tags == 0`）与 **Microsoft Word COM → WPS COM → LibreOffice Headless** 静默渲染复测（`inverted_qmark == 0`、`literal_dollar == 0`）；无已安装引擎记 `degraded`，已安装引擎全部失败记 `fail`，未执行记 `not_run`，未知/借用 COM 实例不得隐藏或退出；`07_` 无插图时不留空 `md/image/`。
 
-> **云端 OCR 与词典避坑（1.4.0 实测）**：SoMark/SoPDF 必须 `output_formats=markdown,json`（`zip+markdown` 报 `code=1105`），安全分片 `<300 页 / <200 MB`。音标校验**禁用** `open-dict-data/ipa-dict/en_UK.txt`（eSpeak-NG 偏移重音脏数据），改用学习型权威英音词典（如 `skywind3000/ECDICT` `ecdict.csv`，MIT），并清洗条目内嵌反斜杠 `\`。
+> **云端 OCR 与词典避坑（1.4.0–1.5.0 实测）**：
+> - SoMark / SoPDF 必须 `output_formats=markdown,json`（`zip+markdown` 报 `code=1105`），安全分片 `<300 页 / <200 MB`；归档图片目录可能为单数 `image/`（而非 `images/`），切勿对已清洗灰度图重复执行 `clean_image()`。
+> - SoMark `text_cross_page` 标记多数打在**段首块**而非续接块，跨页合并前必须按 `source_ref`（part/page/block）排序确定段首，且答案标号整段不跨页合并。
+> - 异常中断后若分片 `job_submit.json` 出现全 `\x00` 空字节导致 `resume` 失败，删除该分片目录后重提可命中服务端缓存快速取回（如 PaddleOCR）。
+> - 音标校验**禁用** `open-dict-data/ipa-dict/en_UK.txt`（eSpeak-NG 偏移重音脏数据），改用学习型权威英音词典（如 `skywind3000/ECDICT` `ecdict.csv`，MIT），并清洗条目内嵌反斜杠 `\`。
 
 ---
 
