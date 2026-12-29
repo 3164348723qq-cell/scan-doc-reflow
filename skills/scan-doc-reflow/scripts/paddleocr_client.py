@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -74,13 +75,13 @@ def get_with_retry(url: str, timeout: int = 60, retries: int = 3, headers: dict 
 
 def cmd_check(token: str) -> int:
     r = requests.get(f"{API_URL}/nonexistent-auth-probe", headers=headers_for(token), timeout=15)
-    # 404 with code 11001 means auth succeeded and job lookup ran; 401/403 means bad token
+    # 404 with code 11001 means auth succeeded and job lookup ran; 401/403 means bad token.
     if r.status_code in (200, 404):
         try:
             body = r.json()
         except Exception:
-            body = {"raw": r.text[:200]}
-        if body.get("code") == 11001 or r.status_code == 200:
+            body = None
+        if isinstance(body, dict) and (body.get("code") == 11001 or (r.status_code == 200 and "data" in body)):
             print(json.dumps({"status": "ok", "provider": "PaddleOCR-VL", "auth": "verified"}, ensure_ascii=False))
             return 0
     print(json.dumps({"status": "fail", "http_status": r.status_code, "detail": r.text[:200]}, ensure_ascii=False))
@@ -119,7 +120,7 @@ def download_results(result_payload: dict, outdir: Path, *, start_page: int = 1,
     if jsonl_url:
         resp = get_with_retry(jsonl_url, timeout=120, retries=3)
         (outdir / "paddleocr_raw.jsonl").write_bytes(resp.content)
-        lines = [ln for ln in resp.text.splitlines() if ln.strip()]
+        lines = [ln for ln in resp.content.decode("utf-8-sig").splitlines() if ln.strip()]
         raw_records = [json.loads(line) for line in lines]
         items = []
         for obj in raw_records:
@@ -131,33 +132,38 @@ def download_results(result_payload: dict, outdir: Path, *, start_page: int = 1,
         page_provenance = resolve_page_map(len(items), start_page=start_page, page_map=page_map, part_id=part_id)
         for item in items:
             page_idx = len(page_markdowns) + 1
+            ref = page_provenance[page_idx - 1]
+            src_page_no = int(ref["source_pdf_page"])
             md_obj = item.get("markdown", {})
             md_text = md_obj.get("text", "") if isinstance(md_obj, dict) else str(md_obj)
+            page_md_text = md_text
             md_images = md_obj.get("images", {}) if isinstance(md_obj, dict) else {}
             for img_rel, img_url in md_images.items():
                 if isinstance(img_url, str) and img_url.startswith("http"):
-                    safe_name = f"p{page_idx:04d}_{Path(img_rel).name}"
+                    raw_stem = re.sub(r"[^a-z0-9._-]+", "-", Path(img_rel).stem.lower()).strip("-._") or "fig"
+                    raw_ext = (Path(img_rel).suffix.lower() or ".png")
+                    safe_name = f"p{src_page_no:04d}_{raw_stem}{raw_ext}"
                     local_img = image_dir / safe_name
                     try:
                         ir = get_with_retry(img_url, timeout=60, retries=3)
                         local_img.write_bytes(ir.content)
                         md_text = md_text.replace(img_rel, f"image/{safe_name}")
+                        page_md_text = page_md_text.replace(img_rel, f"../image/{safe_name}")
                         downloaded_images += 1
                     except Exception as exc:
                         failed_images.append({
-                            "page": page_idx,
+                            "page": src_page_no,
                             "img_rel": img_rel,
                             "error": str(exc)[:240],
                         })
                         print(
-                            f"[WARN] p{page_idx:04d} failed to download image {img_rel}: {exc}",
+                            f"[WARN] p{src_page_no:04d} failed to download image {img_rel}: {exc}",
                             file=sys.stderr,
                             flush=True,
                         )
-            (pages_dir / f"page_{page_idx:04d}.md").write_text(md_text, encoding="utf-8")
-            ref = page_provenance[page_idx - 1]
+            (pages_dir / f"page_{src_page_no:04d}.md").write_text(page_md_text, encoding="utf-8")
             blocks.extend(fragment_blocks(md_text, ref))
-            page_markdowns.append((ref["source_pdf_page"], md_text))
+            page_markdowns.append((src_page_no, md_text))
 
         (outdir / "paddleocr_result.json").write_text(
             json.dumps(raw_records, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -230,6 +236,8 @@ def poll_job(token: str, job_id: str, outdir: Path, poll_sec: int = 5, max_wait_
 
         consecutive_errors = 0
         payload = r.json()
+        if isinstance(payload.get("code"), int) and payload["code"] not in (0, 200):
+            raise RuntimeError(f"PaddleOCR API error payload: {payload}")
         data = payload.get("data", {})
         state = str(data.get("state") or data.get("status") or "").lower()
         progress = data.get("extractProgress") or {}
@@ -304,14 +312,18 @@ def cmd_parse(token: str, file_path: Path, outdir: Path, model: str, page_ranges
     if not job_id:
         sys.exit(f"[ERROR] No jobId in response: {res}")
 
-    (outdir / "job_submit.json").write_text(
+    tmp_sub = outdir / "job_submit.json.tmp"
+    tmp_sub.write_text(
         json.dumps({"job_id": job_id, "model": model, "submitted_at": now_iso(), "upload_sec": round(time.time() - t_sub, 1), "response": res,
                     "page_mapping_request": {"start_page": start_page, "page_map": page_map, "part_id": part_id}}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+    tmp_sub.replace(outdir / "job_submit.json")
     print(f"[submitted] job_id={job_id} model={model} size={size_mb:.2f}MB", flush=True)
     meta = poll_job(token, job_id, outdir, start_page=start_page, page_map=page_map, part_id=part_id)
     print(json.dumps(meta, ensure_ascii=False, indent=2))
+    if not meta.get("jsonl_url_found") or meta.get("pages_extracted", 0) == 0:
+        return 1
     return 0
 
 
@@ -348,7 +360,10 @@ def main() -> int:
                          start_page=args.start_page if args.start_page is not None else 1, page_map=mapping, part_id=args.part_id or "part-1")
     if args.cmd == "resume":
         saved = Path(args.outdir) / "job_submit.json"
-        mapping = json.loads(read_utf8(saved)).get("page_mapping_request", {}) if saved.is_file() else {}
+        saved_obj = json.loads(read_utf8(saved)) if saved.is_file() else {}
+        if saved_obj.get("job_id") and saved_obj["job_id"] != args.job_id:
+            sys.exit(f"[ERROR] Saved job_submit.json belongs to {saved_obj['job_id']}, refusing to resume {args.job_id} in same outdir.")
+        mapping = dict(saved_obj.get("page_mapping_request", {}))
         if args.page_map:
             mapping["page_map"] = json.loads(read_utf8(args.page_map))
         if args.start_page is not None:
@@ -357,6 +372,8 @@ def main() -> int:
             mapping["part_id"] = args.part_id
         meta = poll_job(token, args.job_id, Path(args.outdir), **mapping)
         print(json.dumps(meta, ensure_ascii=False, indent=2))
+        if not meta.get("jsonl_url_found") or meta.get("pages_extracted", 0) == 0:
+            return 1
         return 0
     return 1
 

@@ -22,15 +22,17 @@ from _common import sha256_file, read_utf8
 from _markdown import markdown_images, resolve_image_reference
 from _metadata import format_artifact_paths, resolve_delivery_formats
 
-FORBIDDEN_DIRS = {"assets", "images", "pictures", "pdf", "docx", "html", "json"}
+FORBIDDEN_DIRS = {"assets", "images", "pictures", "media", "pdf", "docx", "html", "json"}
 ASCII_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 ASCII_ASSET_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 
-# Detects Windows drive paths (C:\..., E:/...) and macOS/Linux user home paths (/Users/..., /home/...)
-# without falsely matching URLs like https://example.com/home/page.
+# Detects Windows drive paths (C:\..., E:/...) and macOS/Linux absolute paths (/Users/..., /home/..., /root/..., /opt/...)
+# without falsely matching URLs like https://example.com/a/home/page.
+_URL_RE = re.compile(r"https?://[^\s\"'<>\\]+", re.I)
 ABS_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_])[A-Za-z]:(?:\\\\|/)|(?<![A-Za-z0-9_.:])/(?:Users|home)/[^/\s\"'\\]+"
+    r"(?<![A-Za-z0-9_])[A-Za-z]:(?:\\\\|/)|(?<![A-Za-z0-9_.:/])/(?:Users|home|root|opt)/[^/\s\"'\\]+"
 )
+_FREE_TEXT_KEYS = {"note", "reason", "excerpt", "excerpt_primary", "primary_excerpt", "cloud_excerpt", "description", "human_note", "suggested_fix", "summary", "content", "block_content", "title", "anchor"}
 
 
 def verify_sha256sums(sums_file: Path, *, full_coverage: bool | None = None) -> list[str]:
@@ -208,12 +210,15 @@ def audit_web_ready_dir(web_root: Path, project_root: Path) -> dict:
             if sc_path.is_file():
                 try:
                     sc = json.loads(read_utf8(sc_path))
-                    sc_page_count = (sc.get("book") or {}).get("page_count")
-                    if manifest_page_count is not None and sc_page_count is not None and sc_page_count != manifest_page_count:
-                        errors.append(
-                            f"structured_content page_count ({sc_page_count}) != manifest ({manifest_page_count}) in {rel}")
+                    if isinstance(sc, dict) and isinstance(sc.get("book"), dict):
+                        sc_page_count = sc["book"].get("page_count")
+                        if manifest_page_count is not None and sc_page_count is not None and sc_page_count != manifest_page_count:
+                            errors.append(
+                                f"structured_content page_count ({sc_page_count}) != manifest ({manifest_page_count}) in {rel}")
                 except (OSError, ValueError):
                     pass
+            if (root / "md" / "full.md").exists() or (root / "full.md").exists():
+                errors.append(f"Deprecated full.md is not allowed in {rel}/ (keep whole-book MD in 05_最终交付/markdown-with-picture/)")
             if "downstream_docx" not in manifest:
                 warnings.append(f"manifest.json in {rel} missing downstream_docx record (canonical 05_最终交付/<book>.docx)")
     return {"errors": errors, "warnings": warnings, "bundle_roots": [label(r) for r in roots]}
@@ -289,7 +294,7 @@ def validate_qa_summary(path: Path, project_root: Path, *, active_formats: tuple
     formats = active_formats or resolve_delivery_formats(project_root, qa=data)
     docx_omitted = "docx" not in formats
 
-    def inspect(value, location="", record=False):
+    def inspect(value, location="", record=False, parent_key=""):
         if isinstance(value, dict):
             for key, item in value.items():
                 loc = f"{location}.{key}" if location else key
@@ -309,11 +314,17 @@ def validate_qa_summary(path: Path, project_root: Path, *, active_formats: tuple
                         errors.append(f"QA gate has not run: {rel}:{loc}")
                 elif key.lower() == "pending" and item:
                     errors.append(f"Pending QA placeholder at {rel}:{loc}")
-                inspect(item, loc, record or isinstance(item, (list, dict)))
+                inspect(item, loc, record or isinstance(item, (list, dict)), key)
         elif isinstance(value, list):
             for i, item in enumerate(value):
-                inspect(item, f"{location}[{i}]", True)
+                inspect(item, f"{location}[{i}]", True, parent_key)
         elif isinstance(value, str) and value.strip().lower() in {"pending", "todo", "tbd"}:
+            # Allow honest workbench `human_decision: "pending"` inside source_defects items,
+            # and never misread ordinary prose fields as QA placeholders.
+            if parent_key.lower() in _FREE_TEXT_KEYS:
+                return
+            if path.name == "source_defects.json" and record and parent_key == "human_decision":
+                return
             errors.append(f"Pending QA placeholder at {rel}:{location}")
 
     inspect(data)
@@ -387,7 +398,7 @@ def main() -> int:
     else:
         try:
             sm = json.loads(read_utf8(src_manifest_p))
-            source_book_title = sm.get("book_title")
+            source_book_title = sm.get("book_title") if isinstance(sm, dict) else None
         except Exception as e:
             errors.append(f"Invalid JSON in source_manifest.json: {e}")
 
@@ -405,12 +416,13 @@ def main() -> int:
     else:
         try:
             pm = json.loads(read_utf8(pm_p))
-            route = pm.get("route", {}).get("ocr_route")
-            manifest_book_name = pm.get("book", {}).get("basename")
+            if isinstance(pm, dict):
+                route = pm.get("route", {}).get("ocr_route") if isinstance(pm.get("route"), dict) else None
+                manifest_book_name = pm.get("book", {}).get("basename") if isinstance(pm.get("book"), dict) else None
         except Exception as e:
             errors.append(f"Invalid JSON in project_manifest.json: {e}")
 
-    cloud_dirs = [p.name for p in root.iterdir() if p.is_dir() and ("云端" in p.name or "from-" in p.name)]
+    cloud_dirs = [p.name for p in root.iterdir() if p.is_dir() and ("云端" in p.name or (p.name.startswith("03_") and "from-" in p.name))]
     if route == "local" and cloud_dirs:
         errors.append(f"Route B local project must NOT contain cloud directories: {cloud_dirs}")
     if route == "cloud" and not cloud_dirs:
@@ -435,7 +447,7 @@ def main() -> int:
                 f"Print-stage HTML must not be placed in {scope}/ (move to 01_工程/byproducts/): {hf.relative_to(root).as_posix()}"
             )
 
-    # 5. JSON parse + zero absolute path hardcoding check (excluding byproducts/)
+    # 5. JSON parse + zero absolute path hardcoding check (excluding byproducts/ and raw OCR dumps)
     for jf in root.rglob("*.json"):
         if "byproducts" in jf.parts:
             continue
@@ -446,7 +458,10 @@ def main() -> int:
         except Exception as e:
             errors.append(f"Invalid JSON ({rel}): {e}")
             continue
-        if ABS_PATH_RE.search(raw):
+        if jf.name in {"paddleocr_result.json", "job_response.json"}:
+            continue
+        sanitized = _URL_RE.sub("", raw)
+        if ABS_PATH_RE.search(sanitized):
             errors.append(f"Absolute path leak in manifest: {rel}")
 
     # 6. Delivery-stage checks (format-aware: 3-format default or explicit 4-format opt-in; prefer book.basename from project_manifest.json)

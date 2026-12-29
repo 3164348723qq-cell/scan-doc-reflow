@@ -82,7 +82,11 @@ def locked_source(project: Path, *, required: bool = False) -> dict | None:
         raise ValueError("Locked source path escapes project")
     if not path.is_file() or sha256_file(path) != digest:
         raise ValueError("Stale locked source: PDF hash does not match source_manifest.json")
-    return {"path": path.relative_to(project.resolve()).as_posix(), "sha256": digest, "bytes": path.stat().st_size}
+    expected_bytes = data.get("locked_pdf_bytes")
+    actual_bytes = path.stat().st_size
+    if isinstance(expected_bytes, int) and not isinstance(expected_bytes, bool) and actual_bytes != expected_bytes:
+        raise ValueError("Stale locked source: PDF byte count does not match source_manifest.json")
+    return {"path": path.relative_to(project.resolve()).as_posix(), "sha256": digest, "bytes": actual_bytes}
 
 
 def resolve_build_metadata(args, md: Path, project: Path) -> dict:
@@ -141,11 +145,13 @@ def resolve_build_metadata(args, md: Path, project: Path) -> dict:
             "仅本地单路待复核" if metadata.get("ocr_route") in {"local", "b2"} else "待核验")
     metadata["badge"] = badge
     metadata["verification"] = verification
+    metadata["book_id"] = args.book
     return metadata
 
 
 def make_build_binding(project: Path, md: Path, pdf: Path, metadata: dict) -> dict:
     source = locked_source(project)
-    return {"book": metadata["title"], "version": metadata["version"],
+    stable_book = metadata.get("book_id") or metadata["title"]
+    return {"book": stable_book, "display_title": metadata["title"], "version": metadata["version"],
             "source_pdf": source, "source_md": {"path": md.relative_to(project).as_posix(), "sha256": sha256_file(md)} if md.is_relative_to(project) else None,
             "pdf_sha256": sha256_file(pdf)}

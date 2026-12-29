@@ -206,9 +206,11 @@ def run_batch_export() -> dict:
             it["reflowed_crop_image_rel"] = ref_crop_rel
             it["reflowed_exports"] = ref_exports
             it["has_annotations"] = bool(src_strokes or ref_exports)
+            decision = it.get("human_decision", "pending")
+            if decision in ("confirmed_delete", "restore_with_fix", "keep_as_is"):
+                it["status"] = "resolved"
             it["updated_at"] = now_iso()
 
-            decision = it.get("human_decision", "pending")
             note = (it.get("human_note") or "").strip()
             if decision != "pending" or note or src_strokes or ref_exports:
                 actionable.append({
@@ -313,8 +315,17 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_POST(self):
+        origin = self.headers.get("Origin")
+        host = self.headers.get("Host", "")
+        if origin and urlparse(origin).netloc not in {host, f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}:
+            return self._send_json(403, {"error": "cross-origin request blocked"})
         parsed = urlparse(self.path)
-        length = int(self.headers.get("Content-Length", "0"))
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return self._send_json(400, {"error": "invalid Content-Length"})
+        if length < 0 or length > 20 * 1024 * 1024:
+            return self._send_json(413, {"error": "payload too large"})
         body = self.rfile.read(length) if length > 0 else b"{}"
         try:
             payload = json.loads(body.decode("utf-8"))
@@ -819,7 +830,7 @@ function renderList() {
     div.onclick = () => { activeId = it.defect_id; renderList(); loadActive(); };
     div.innerHTML = `
       <div class="card-head">
-        <span class="did">${it.defect_id} · 原图p.${it.pdf_page}${refPages}</span>
+        <span class="did">${escapeHtml(String(it.defect_id || ''))} · 原图p.${escapeHtml(String(it.pdf_page ?? ''))}${escapeHtml(refPages)}</span>
         <span class="badge ${cls}">${label}${annTag}</span>
       </div>
       <div class="meta">${escapeHtml(it.section || '')} ｜ ${escapeHtml(it.category || '')}</div>
@@ -856,7 +867,7 @@ function loadActive() {
   if (!it) return;
   if (appState.primary_label) document.getElementById('primaryEngineTitle').textContent = appState.primary_label;
   if (appState.verifier_label) document.getElementById('verifierEngineTitle').textContent = appState.verifier_label;
-  document.getElementById('primaryExcerpt').textContent = it.primary_excerpt || it.cloud_excerpt || '（无）';
+  document.getElementById('primaryExcerpt').textContent = it.primary_excerpt || it.excerpt_primary || it.cloud_excerpt || '（无）';
   document.getElementById('verifierExcerpt').textContent = it.verifier_excerpt || it.xiaomi_excerpt || '（无）';
   noteInput.value = it.human_note || '';
   for (const k of ['confirmed_delete', 'restore_with_fix', 'keep_as_is']) {
@@ -1209,6 +1220,7 @@ document.addEventListener('keydown', (e) => {
 
 window.addEventListener('resize', () => { fitSide('source'); fitSide('reflowed'); });
 window.addEventListener('beforeunload', () => {
+  if (typeof isExporting !== 'undefined' && isExporting) return;
   cancelPendingSave();
   navigator.sendBeacon('/api/save', JSON.stringify({ state: appState, annotations }));
 });
@@ -1329,92 +1341,87 @@ def map_defects_to_reflowed_pdf(items: list[dict], pdf_path: Path, out_dir: Path
     from _provenance import resolve_printed_folio
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    doc = pymupdf.open(str(pdf_path))
-    page_texts = [pg.get_text("text", sort=True) for pg in doc]
+    with pymupdf.open(str(pdf_path)) as doc:
+        page_texts = [pg.get_text("text", sort=True) for pg in doc]
+        total_pages = len(page_texts)
 
-    # Probe ONLY leading front-matter pages for an optional front defect summary table,
-    # stopping immediately once actual body page markers appear (never mis-triggers on body/appendix text).
-    body_start_idx = 0
-    front_probe_limit = min(5, max(0, len(page_texts) - 1))
-    page_marker_re = re.compile(r"(?:原笔记|原书)(?:\s+(前言|目录))?\s*p\.(\d+)\b")
-    for idx in range(front_probe_limit):
-        txt = page_texts[idx]
-        if page_marker_re.search(txt):
-            break
-        if any(kw in txt for kw in ("疑点汇总", "疑点核对状态", "原书疑点清单", "待确认疑点汇总")):
-            body_start_idx = idx + 1
+        # Probe ONLY leading front-matter pages for an optional front defect summary table,
+        # stopping immediately once actual body page markers appear (never mis-triggers on body/appendix text).
+        body_start_idx = 0
+        front_probe_limit = min(5, max(0, total_pages - 1))
+        page_marker_re = re.compile(r"(?:原笔记|原书)(?:\s+(前言|目录))?\s*p\.(\d+)\b")
+        for idx in range(front_probe_limit):
+            txt = page_texts[idx]
+            if page_marker_re.search(txt):
+                break
+            if any(kw in txt for kw in ("疑点汇总", "疑点核对状态", "原书疑点清单", "待确认疑点汇总")):
+                body_start_idx = idx + 1
 
-    # Pre-index original page spans in reflowed PDF using 〔原笔记 p.X〕 / 〔原书 [前言|目录] p.X〕 markers
-    ns_page_spans: dict[tuple[str, int], list[int]] = {}
-    orig_page_spans: dict[int, list[int]] = {}
-    last_end_page = body_start_idx + 1
-    for idx in range(body_start_idx, len(page_texts)):
-        for m in page_marker_re.finditer(page_texts[idx]):
-            ns = (m.group(1) or "").strip()
-            orig_no = int(m.group(2))
-            end_p = idx + 1
-            start_p = min(last_end_page, end_p)
-            span = list(range(start_p, end_p + 1))
-            ns_page_spans[(ns, orig_no)] = span
-            if not ns or orig_no not in orig_page_spans:
-                orig_page_spans[orig_no] = span
-            last_end_page = end_p + 1 if end_p < len(page_texts) else end_p
+        ns_page_spans: dict[tuple[str, int], list[int]] = {}
+        orig_page_spans: dict[int, list[int]] = {}
+        last_end_page = body_start_idx + 1
+        for idx in range(body_start_idx, total_pages):
+            for m in page_marker_re.finditer(page_texts[idx]):
+                ns = (m.group(1) or "").strip()
+                orig_no = int(m.group(2))
+                end_p = idx + 1
+                start_p = min(last_end_page, end_p)
+                span = list(range(start_p, end_p + 1))
+                ns_page_spans[(ns, orig_no)] = span
+                if not ns or orig_no not in orig_page_spans:
+                    orig_page_spans[orig_no] = span
+                last_end_page = end_p + 1 if end_p < total_pages else end_p
 
-    compact_pages = [re.sub(r"\s+", "", t).casefold() for t in page_texts]
-    needed_pages: set[int] = set()
-    mapping: dict[str, list[int]] = {}
+        compact_pages = [re.sub(r"\s+", "", t).casefold() for t in page_texts]
+        needed_pages: set[int] = set()
+        mapping: dict[str, list[int]] = {}
 
-    for it in items:
-        did = it["defect_id"]
-        orig_p = it.get("pdf_page")
-        hits: list[int] = []
+        for it in items:
+            did = it["defect_id"]
+            orig_p = it.get("pdf_page")
+            hits: list[int] = []
 
-        # Priority 1: exact defect marker like "疑点 D-001" / "复核 D-006" in body pages
-        did_re = re.compile(rf"(?:疑点|复核)\s*{re.escape(did)}|{re.escape(did)}\b")
-        for idx in range(body_start_idx, len(page_texts)):
-            if did_re.search(page_texts[idx]):
-                hits.append(idx + 1)
-
-        # Priority 2: explicit text probe if supplied on defect item
-        probe = it.get("reflowed_probe")
-        if not hits and isinstance(probe, str) and probe.strip():
-            needle = re.sub(r"\s+", "", probe).casefold()
-            for idx in range(body_start_idx, len(compact_pages)):
-                if needle in compact_pages[idx]:
+            did_re = re.compile(rf"(?:疑点|复核)\s*{re.escape(did)}|{re.escape(did)}\b")
+            for idx in range(body_start_idx, total_pages):
+                if did_re.search(page_texts[idx]):
                     hits.append(idx + 1)
 
-        # Priority 3: explicit printed_page/namespace or book_map folio mapping, else direct source page fallback
-        if not hits:
-            if isinstance(it.get("printed_page"), int):
-                folio_ns = str(it.get("folio_namespace") or "").strip()
-                folio_no = int(it["printed_page"])
-                hits = list(ns_page_spans.get((folio_ns, folio_no)) or orig_page_spans.get(folio_no) or [])
-            elif isinstance(orig_p, int):
-                folio = resolve_printed_folio(orig_p, book_map) if book_map else {"printed_page": orig_p, "namespace": ""}
-                f_ns, f_no = folio.get("namespace", ""), folio.get("printed_page")
-                if isinstance(f_no, int) and (f_ns, f_no) in ns_page_spans:
-                    hits = list(ns_page_spans[(f_ns, f_no)])
-                elif isinstance(f_no, int) and not f_ns and f_no in orig_page_spans:
-                    hits = list(orig_page_spans[f_no])
-                elif orig_p in orig_page_spans:
-                    hits = list(orig_page_spans[orig_p])
+            probe = it.get("reflowed_probe")
+            if not hits and isinstance(probe, str) and probe.strip():
+                needle = re.sub(r"\s+", "", probe).casefold()
+                for idx in range(body_start_idx, len(compact_pages)):
+                    if needle in compact_pages[idx]:
+                        hits.append(idx + 1)
 
-        # Priority 4: fallback to any body page mentioning the section heading prefix
-        if not hits and it.get("section"):
-            sec_key = it["section"].split()[-1][:8]
-            for idx in range(body_start_idx, len(page_texts)):
-                if sec_key and sec_key in page_texts[idx]:
-                    hits.append(idx + 1)
+            if not hits:
+                if isinstance(it.get("printed_page"), int):
+                    folio_ns = str(it.get("folio_namespace") or "").strip()
+                    folio_no = int(it["printed_page"])
+                    hits = list(ns_page_spans.get((folio_ns, folio_no)) or orig_page_spans.get(folio_no) or [])
+                elif isinstance(orig_p, int):
+                    folio = resolve_printed_folio(orig_p, book_map) if book_map else {"printed_page": orig_p, "namespace": ""}
+                    f_ns, f_no = folio.get("namespace", ""), folio.get("printed_page")
+                    if isinstance(f_no, int) and (f_ns, f_no) in ns_page_spans:
+                        hits = list(ns_page_spans[(f_ns, f_no)])
+                    elif isinstance(f_no, int) and not f_ns and f_no in orig_page_spans:
+                        hits = list(orig_page_spans[f_no])
+                    elif orig_p in orig_page_spans:
+                        hits = list(orig_page_spans[orig_p])
 
-        hits = sorted(set(hits))
-        mapping[did] = hits
-        needed_pages.update(hits)
+            if not hits and isinstance(it.get("section"), str):
+                parts = it["section"].split()
+                sec_key = parts[-1][:8] if parts else ""
+                for idx in range(body_start_idx, total_pages):
+                    if sec_key and sec_key in page_texts[idx]:
+                        hits.append(idx + 1)
 
-    # Render needed reflowed PDF pages cleanly
-    for pno in sorted(needed_pages):
-        pix = doc[pno - 1].get_pixmap(dpi=dpi)
-        pix.save(str(out_dir / f"reflowed_p{pno:03d}.png"))
-    doc.close()
+            hits = sorted(set(hits))
+            mapping[did] = hits
+            needed_pages.update(hits)
+
+        for pno in sorted(needed_pages):
+            pix = doc[pno - 1].get_pixmap(dpi=dpi)
+            pix.save(str(out_dir / f"reflowed_p{pno:03d}.png"))
     return mapping
 
 

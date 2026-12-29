@@ -23,11 +23,17 @@ track u ul var video wbr svg path rect circle ellipse line polyline polygon g de
 use symbol text tspan math mi mn mo ms mtext mrow mfrac msup msub msubsup msqrt mroot
 mtable mtr mtd semantics annotation annotation-xml munderover munder mover mspace""".split())
 TAG_RE = re.compile(r"<\s*(/?)\s*([A-Za-z][\w:-]*)(?=[\s/>]).*>", re.S)
-ANGLE_RE = re.compile(r'''<!--[\s\S]*?-->|<(?:[^<>"']|"[^"]*"|'[^']*')*>''')
+ANGLE_RE = re.compile(
+    r'''<!--[\s\S]*?-->'''
+    r'''|(?i:<!DOCTYPE\b[^>]*>)'''
+    r'''|<(?i:https?://|mailto:)[^\s<>]+>'''
+    r'''|</?[A-Za-z][\w:-]*(?:(?:[ \t]+(?:\r?\n[ \t]*)?|\r?\n[ \t]*)[A-Za-z_:][\w.:-]*(?:[ \t]*=[ \t]*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*[ \t]*(?:\r?\n[ \t]*)?/?>'''
+    r'''|<[^\s<>"'\r\n]+>'''
+)
 PANDOC_MARKDOWN_READER = "markdown+tex_math_dollars+pipe_tables+raw_html+fenced_divs-fancy_lists-smart-markdown_in_html_blocks"
 FENCE_OPEN_RE = re.compile(r" {0,3}(?:>[ \t]*)*(`{3,}|~{3,})[^\r\n]*(?:\r?\n|$)")
 RULE_RE = re.compile(r"[ \t]*(?:[-*_][ \t]*){3,}(?:\r?\n|$)")
-LINK_OPEN_RE = re.compile(r"!?\[(?:\\.|[^\]\\])*\]\(")
+LINK_OPEN_RE = re.compile(r"!?\[(?:\\.|\[[^\]\n]*\]|[^\]\\\n]|\n(?![ \t]*\n))*\]\(")
 ANSWER_VALUE = r"(?:(?:[①-⑳]+\s*)?[A-H]{1,8}|[①-⑳]+)(?:[.．。])?"
 
 
@@ -207,7 +213,7 @@ def markdown_spans(text: str):
                 rule = RULE_RE.match(text, pos)
                 if rule:
                     end, kind = rule.end(), "markup"
-        if end == pos and text[pos] == "\\" and pos + 1 < size and text[pos + 1] in "$`<\\":
+        if end == pos and text[pos] == "\\" and pos + 1 < size and text[pos + 1] in "$`<\\|":
             end, kind = pos + 2, "escape"
         if end == pos and text[pos] == "`" and not escaped(text, pos):
             run = re.compile(r"`+").match(text, pos).group()
@@ -282,9 +288,20 @@ def protect_pandoc_literals(text: str) -> str:
 
     Explicit mailto/URL autolinks remain intentional links. To intentionally link
     an email use Markdown [label](mailto:...) or <mailto:...>.
+    Also shields bare CS/note placeholders colliding with HTML5 tag names
+    (e.g. `<data>`, `<header>`, `<source>`, `<label>`, `<link>`, `<time>`, `<option>`)
+    when they carry no attributes and have no matching closing tag in the document.
     """
+    ambiguous_tags = {"data", "header", "source", "label", "link", "time", "option", "title"}
+    closed_tags = {m.group(1).lower() for m in re.finditer(r"</\s*([A-Za-z][\w:-]*)\s*>", text)}
+
     def angle(token: str) -> str:
-        if is_html_tag(token) or re.match(r"<(?:https?://|mailto:)", token, re.I):
+        if re.match(r"<(?:https?://|mailto:)", token, re.I):
+            return token
+        m = re.fullmatch(r"<\s*([A-Za-z][\w:-]*)\s*>", token)
+        if m and m.group(1).lower() in ambiguous_tags and m.group(1).lower() not in closed_tags:
+            return html.escape(token, quote=False)
+        if is_html_tag(token):
             return token
         return html.escape(token, quote=False)
 
@@ -323,6 +340,8 @@ def math_boundary_warnings(text: str) -> list[dict]:
                     warnings.append({"line": text.count("\n", 0, start) + 1, "issue": "display_math_not_standalone_line", "excerpt": whole[:80]})
             if not token.endswith("$$") or len(token) < 4:
                 warnings.append({"line": line, "issue": "unclosed_display_math"})
+            elif re.search(r"(?m)^\s*>\s*\[![A-Za-z]+\]", token[2:-2]):
+                warnings.append({"line": line, "issue": "display_math_wraps_markdown_block", "excerpt": token[:80]})
         elif kind == "math_inline":
             inner = token[1:-1]
             if inner != inner.strip():

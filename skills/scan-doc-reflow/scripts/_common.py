@@ -81,16 +81,20 @@ def natural_sort_key(path: Path) -> tuple:
 def list_source_images(folder: Path) -> list[Path]:
     """List supported images in natural order (consistent across init & OCR runners)."""
     imgs = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS]
-    bases = set()
-    for p in imgs:
-        m = re.match(r"^(.*?)\s*\((\d+)\)$", p.stem)
-        bases.add(m.group(1).strip().lower() if m else p.stem.lower())
-    if len(bases) == 1 and len(imgs) > 1:
-        imgs.sort(key=natural_sort_key)
-    else:
-        def general_nat(p: Path):
-            return [int(x) if x.isdigit() else x.lower() for x in re.split(r"(\d+)", p.name)]
-        imgs.sort(key=general_nat)
+
+    def _split_paren(p: Path) -> tuple[str, int, int, str]:
+        stem = p.stem
+        m = re.match(r"^(.*?)\s*\((\d+)\)$", stem)
+        if m:
+            return (m.group(1).strip().lower(), 1, int(m.group(2)), p.suffix.lower())
+        return (stem.lower(), 0, 0, p.suffix.lower())
+
+    def _sort_key(p: Path) -> tuple:
+        base, has_paren, num, ext = _split_paren(p)
+        parts = [(0, int(x)) if x.isdigit() else (1, x.lower()) for x in re.split(r"(\d+)", base)]
+        return (parts, has_paren, num, ext, p.name.lower())
+
+    imgs.sort(key=_sort_key)
     return imgs
 
 
@@ -105,10 +109,21 @@ def find_browser() -> str | None:
     return None
 
 
+def _quote_ps_arg(arg: str) -> str:
+    """Quote a single argument safely for Windows Start-Process -ArgumentList."""
+    if not arg:
+        return '""'
+    if not re.search(r'[\s"&<>|^()]', arg):
+        return arg
+    escaped = arg.replace('"', '\\"')
+    return f'"{escaped}"'
+
+
 def run_windows_browser_start_process(
     browser: str, browser_args: list[str], *, env: dict | None = None, timeout: int = 180
 ) -> subprocess.CompletedProcess:
     """Launch Chrome/Edge via PowerShell Start-Process -Wait when direct GUI stub returns early."""
+    quoted_args = [_quote_ps_arg(str(a)) for a in browser_args]
     ps_script = (
         "$a = $env:SDR_BROWSER_ARGS | ConvertFrom-Json; "
         "$p = Start-Process -FilePath $env:SDR_BROWSER_EXE -ArgumentList $a "
@@ -118,7 +133,7 @@ def run_windows_browser_start_process(
     merged_env = {
         **(env or os.environ),
         "SDR_BROWSER_EXE": str(browser),
-        "SDR_BROWSER_ARGS": json.dumps(browser_args, ensure_ascii=False),
+        "SDR_BROWSER_ARGS": json.dumps(quoted_args, ensure_ascii=False),
     }
     return subprocess.run(
         ["powershell", "-NoProfile", "-Command", ps_script],
@@ -165,18 +180,27 @@ def composite_on_white_rgb(im):
 def encode_image_for_vlm(image_path: Path) -> tuple[str, str]:
     """Return (mime_subtype, base64_ascii) safe for OpenAI-compatible VLM APIs.
 
-    Directly streams JPEG/PNG/WEBP; transcodes BMP/TIFF to RGB PNG in memory
-    (with white background compositing) so inference servers never reject them.
+    Directly streams unrotated opaque JPEG/PNG/WEBP; applies EXIF orientation
+    transposition and white-background alpha compositing whenever a photo is
+    rotated or carries transparency, and transcodes BMP/TIFF to RGB PNG.
     """
-    ext = image_path.suffix.lower()
-    if ext in (".jpg", ".jpeg"):
-        return "jpeg", base64.b64encode(image_path.read_bytes()).decode("ascii")
-    if ext == ".png":
-        return "png", base64.b64encode(image_path.read_bytes()).decode("ascii")
-    if ext == ".webp":
-        return "webp", base64.b64encode(image_path.read_bytes()).decode("ascii")
-
     from PIL import Image, ImageOps
+
+    ext = image_path.suffix.lower()
+    if ext in (".jpg", ".jpeg", ".png", ".webp"):
+        with Image.open(image_path) as im:
+            orient = im.getexif().get(274, 1)
+            has_alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)
+            if orient in (None, 1) and not has_alpha:
+                mime = "jpeg" if ext in (".jpg", ".jpeg") else ext.lstrip(".")
+                return mime, base64.b64encode(image_path.read_bytes()).decode("ascii")
+            fixed = ImageOps.exif_transpose(im)
+            rgb = composite_on_white_rgb(fixed)
+            buf = io.BytesIO()
+            fmt = "JPEG" if ext in (".jpg", ".jpeg") else "PNG"
+            save_kw = {"quality": 95} if fmt == "JPEG" else {}
+            rgb.save(buf, format=fmt, **save_kw)
+            return ("jpeg" if fmt == "JPEG" else "png"), base64.b64encode(buf.getvalue()).decode("ascii")
 
     with Image.open(image_path) as im:
         fixed = ImageOps.exif_transpose(im)
@@ -184,6 +208,15 @@ def encode_image_for_vlm(image_path: Path) -> tuple[str, str]:
         buf = io.BytesIO()
         rgb.save(buf, format="PNG")
         return "png", base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def make_local_session():
+    """Return a requests.Session that bypasses system HTTP(S) proxies for localhost OCR."""
+    import requests
+
+    sess = requests.Session()
+    sess.trust_env = False
+    return sess
 
 
 def verify_local_openai_server(base_url: str, expected_model: str, server_label: str) -> dict:
@@ -194,9 +227,10 @@ def verify_local_openai_server(base_url: str, expected_model: str, server_label:
     if root.endswith("/v1"):
         root = root[:-3]
 
+    sess = make_local_session()
     # Ollama exposes /api/tags; reject accidental Ollama port collisions
     try:
-        r_ol = requests.get(f"{root}/api/tags", timeout=3)
+        r_ol = sess.get(f"{root}/api/tags", timeout=3)
         if r_ol.status_code == 200 and "models" in r_ol.text:
             sys.exit(
                 f"[ERROR] Port {root} is serving Ollama! {server_label} official BF16 server is required; "
@@ -206,7 +240,7 @@ def verify_local_openai_server(base_url: str, expected_model: str, server_label:
         pass
 
     try:
-        r_m = requests.get(f"{root}/v1/models", timeout=5)
+        r_m = sess.get(f"{root}/v1/models", timeout=5)
         r_m.raise_for_status()
         data = r_m.json()
     except Exception as e:

@@ -2,6 +2,37 @@
 
 All notable changes to `scan-doc-reflow` are documented in this file.
 
+## [1.5.1] - 2026-12-29
+
+### Integrity, Security, Audit Accuracy & Handwritten-Note Hardening
+- **`package_delivery.py` / `validate_project.py`**:
+  - Merge `stage_timings.json` by stage key instead of overwriting OCR/verify/sample timings on repackage.
+  - Retain non-empty `source_defects.json` ledgers (`items` or `records`) even if top-level `status` is `"pending"`; standardize fallback schema on `"items"`.
+  - Verify `content_audit.json` input bindings match the actual packaged deliverables for the current book (not only self-reported hashes).
+  - Scope `validate_project.py` `ABS_PATH_RE` after stripping URLs (preventing false hits on `https://example.com/a/home/page`) and extend checks to `/root/`, `/opt/`, raw `03_` dumps excluded, `media/` & `07_/full.md` blocked, and `human_decision: "pending"` / free-text notes separated from QA gate statuses.
+- **`build_deliverables.py` / `_common.py` / `_metadata.py` / `_layout_utils.py`**:
+  - Guard `--docx-qa-dir == outdir` (prevents deleting delivered `<book>.pdf`), `SameFileError` on image copy/MD self-write, `--print-html` input collision, `pdf_doc.metadata or {}`, and PID-independent `.sdr_chromium_*` dirs; render PDF via temp file so early stub exits cannot silently reuse stale PDFs.
+  - Quote Windows `Start-Process -ArgumentList` args containing spaces/metacharacters (`_common._quote_ps_arg`).
+  - Apply EXIF orientation transposition and white-background alpha compositing to rotated/transparent JPEG/PNG/WEBP in `encode_image_for_vlm()`, fix mixed-prefix sorting in `list_source_images()`, and bypass system proxies via `trust_env=False` for localhost OCR health/requests.
+  - Keep `build_binding["book"]` stable (`args.book`) when `--cover-title` overrides display title, and check `locked_pdf_bytes` in `locked_source()`.
+  - Preserve inline math/code inside callout titles by extracting `custom_title` from the original unmasked line in `preprocess_callouts()`, and avoid false `scan_fill_blank_risks()` warnings caused by masked math.
+  - Clip `y_end` and `x1` in `_layout_utils._band_ink_density()` to prevent `IndexError` on bottom-edge blanks, and ignore escaped `\|` in `_table_signature()`.
+- **`audit_deliverables.py` / `_markdown.py`**:
+  - Count raster XObjects and vector SVG drawings separately in `audit_pdf_layout()` (eliminating false "missing images" failures on vector-SVG PDFs).
+  - Skip `<style>`, `<script>`, KaTeX `<annotation>`, and `.katex-html` duplicate visual trees in `_HTMLTables`; guard non-numeric spans; preserve inline code inside pipe table cells and trailing escaped `\|`.
+  - Extend `canonical_cell()` math symbols (`\le`, `\ge`, `\ne`, `\pm`, `\mp`, `\approx`, `\in`, `\Delta`, `\Sigma`, `\Omega`, etc.) and strip invisible Unicode math chars (`U+2061`–`U+2064`) in `normalize_text()`.
+  - Detect naked `begin{array}`/`end{array}` and leaked `\int`/`\frac`/`\leq`/`\quad`/`\lt`/`\gt` outside math in `scan_latex_residue()`; ignore currency ranges and assembly immediates (`$0x80`) in `scan_html_table_dollars()`; report invalid `font-weight` (e.g. `False`), `viewBox` overflow, tiny fonts (`< 9.5`), and `dark_mode_risks` in `scan_svg_compatibility()`; add `deliverable_purity` advisories for verbose multi-line VLM alt text and leaked OCR engine debug strings; protect `--figure-meta-json` and scanned SVGs from `--out` overwrite.
+  - Protect bare HTML5-colliding placeholders (`<data>`, `<header>`, `<source>`, `<label>`, `<link>`, `<time>`, `<option>`, `<title>`), flag display math wrapping Markdown callout blocks, add `|` to backslash-escape spans so escaped `\|` in pipe tables is preserved, prevent `LINK_OPEN_RE` from crossing blank lines when OCR emits an unclosed `[` (e.g. `A[J, int n)`), tighten `ANGLE_RE` so bare comparisons like `<= pivot` cannot swallow following display math as HTML spans, and omit `svg_compatibility` when a document references 0 SVGs.
+  - Match `audit_pdf_tables()` using `canonical_cell()` across both `sort=True` and content-stream (`sort=False`) PDF text so multi-line wrapped cells interleaved by adjacent columns still verify cleanly; when `sort=True` shuffles inline `<code>`/math baselines relative to CJK in `audit_deliverables()`, fall back to content-stream (`sort=False`) only if it strictly improves prose coverage (recording `stream_order` on `pdf_prose` and `pdf_tables`); use `(?![A-Za-z])` in `raw_latex_cmd` so CJK-adjacent residue like `\quad上文` is caught.
+- **`export_web_ready.py`**:
+  - Add `--split-level {1,2,auto}` for single-H1 handwritten notes, strip trailing `---` separators from non-final chapters, prevent chapter/section ID collisions, preserve lossless `markdown` inside `structured_content.json` sections, retain fenced code body text in `search_index.json` `plain_text`, handle `"build_binding": null`, skip multi-line HTML comment headings, parse `原页 p.X—p.Y` ranges in `extract_page_range()`, and inspect the full SVG tree for white backdrops, invalid `font-weight`, and dark-mode contrast risks.
+- **`paddleocr_client.py` / `paddleocr_vl_local.py` / `local_verify_ocr.py` / `build_defect_workbench.py` / `init_project.py`**:
+  - Decode JSONL via `resp.content.decode("utf-8-sig")`, tighten `cmd_check()`, fail fast on non-zero API `code` or empty results, atomically write `job_submit.json`, verify `job_id` on `resume`, and rewrite `pages/*.md` images to `../image/` using global `source_pdf_page` ASCII names.
+  - Add HTTP 400 fallback for non-standard `repetition_penalty`, skip penalty retry on `too_short`, prefer non-truncated retries, write atomically with hash-bound `page_cache_meta.json`, compute `avg_elapsed_sec` over freshly run pages, and support `--pages` ranges.
+  - Move `local_verify_ocr.py` default port off `11434` (to `18000`), emit `--verification-json`-compatible summary fields with honest `"warn"` when flagged/low-similarity pages remain, strip `[[UNCERTAIN]]`/`[FIGURE:]` in diffs, and record primary/verifier hashes.
+  - Fix workbench `excerpt_primary` fallback display, `escapeHtml` XSS, `Origin`/`Host` + `Content-Length` checks, `beforeunload` `isExporting` guard, `pymupdf.open()` context manager, empty `section` guard, and `status: "resolved"` sync; keep `init_project.py` init-time badges honest (`待核验`/`仅本地单路待复核`), preserve lossless PNG on rotated PNG/TIFF, and validate `--book`/`--provider` basenames.
+- Added `tests/test_v151_handwriting_fixes.py` regression suite covering all fixes above.
+
 ## [1.5.0] - 2026-12-27
 
 ### Audit Gate & Script Hardening (from 4-Book 408 Reflow, ~1,824 pages)
@@ -70,7 +101,7 @@ All notable changes to `scan-doc-reflow` are documented in this file.
 - Added `--page-size` (`a4` / `16k`), `--theme-css`, `--cover-title`, `--no-cover-banner`, and `--no-link-toc` to `build_deliverables.py`.
 - Replaced fragile text-only bookmark matching with visible GoTo sentinel link extraction (`_inject_heading_ids_and_sentinel`, `_extract_sentinel_link_toc`, `chromium_link_index`) so duplicate section titles resolve accurately to exact PDF page destinations before stripping sentinel pages; masked front-matter TOC entries in text-anchor fallback mode (`_mask_toc_page_entries`).
 - Fixed headless Chromium/Edge invocation on Windows (`_common.py`, `build_deliverables.py`, `render_html_mindmap.py`) to avoid restrictive `0o700` ACLs from `tempfile.mkdtemp()` and handle early stub returns cleanly via `Start-Process`.
-- Added cross-page table CSS pagination (`thead { display: table-header-group; }`, `tr { break-inside: avoid; }`, removed `table { break-inside: avoid; }`) and separated standalone writing blanks (`<hr class="writing-line">` / `<div class="writing-rule">`) from inline fill blanks (`<span class="blank-inline">`).
+- Added cross-page table CSS pagination (`thead { display: table-header-group; }`, `tr { break-inside: avoid; }`, removed `table { break-inside: avoid; }`) and separated standalone writing blanks (`<p class="fill-blank-line-wrap"><span class="fill-blank-line">`) from inline fill blanks (`<span class="fill-blank">`).
 - Added `skills/scan-doc-reflow/scripts/render_html_mindmap.py` to render JSON/YAML/outline mindmaps as HTML+CSS cards (`mint`, `blue`, `slate`), capture clipped-free auto-trimmed PNGs, and emit `<!-- mindmap-text: ... -->` comments.
 
 ### Layout Geometry Audits, OCR Block Ledger & P0/P1/P2 Fixes
@@ -78,7 +109,7 @@ All notable changes to `scan-doc-reflow` are documented in this file.
   - `detect_fill_blank_rules`: pixel-level scanner for standalone horizontal writing rules on scanned PDF pages while filtering out table grids bordered by vertical cell walls.
   - `normalize_paddleocr_blocks` & `detect_cross_page_tables`: preserves all OCR layout blocks (including headers/footers omitted from per-page Markdown) into `normalized_blocks.jsonl` and flags cross-page continuation candidates into `cross_page_table_candidates.json` (wired into `paddleocr_client.py`).
 - Upgraded `audit_deliverables.py` (`--html`, `audit_html_tables`, `audit_pdf_tables`, `audit_writing_lines`, `audit_pdf_layout`) and fixed heading-after-table regex anchoring (`^[ \t]*` instead of `^\s*`).
-- Upgraded `build_deliverables.py` structured JSON (`schema_version = "3.1"`) with separate `source_pdf_pages`, typed `printed_pages` (`{"namespace", "folio"}`), `headings` (H1–H4), and `headings_full` (H1–H6); fixed `_count_external_http_resources` and `_count_unexpected_pdf_dollars` false positives.
+- Upgraded `build_deliverables.py` structured JSON (`schema_version = "2.2"`; QA JSON `"3.1"`) with separate `source_pdf_pages`, typed `printed_pages` (`{"namespace", "folio"}`), `headings` (H1–H4), and `headings_full` (H1–H6); fixed `_count_external_http_resources` and `_count_unexpected_pdf_dollars` false positives.
 - Added `resolve_printed_folio` (`_provenance.py`) and automatic `book_map.json` folio resolution (`front_matter_pages` / `folio_ranges` / `main_body`) in `build_defect_workbench.py`.
 - Fixed `export_web_ready.py` H3 nesting under H2 in `manifest.json` TOC, `has_math` detection ignoring escaped `\$`, and deterministic hash-disambiguated section IDs (`chNN-sMM-<hash6>`) for non-ASCII headings.
 - Added `tests/test_p3_upgrades.py` regression coverage and synchronized project documentation and references.

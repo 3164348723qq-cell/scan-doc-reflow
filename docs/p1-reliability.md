@@ -140,8 +140,7 @@ Inserted formula/page-number noise is tolerated; footnote bodies are checked
 separately to allow pagination to move them. DOCX tables are compared by logical
 cell position, expanding spans and comparing linear formula text across TeX and
 OMML. This is a text-fidelity check, not a proof of mathematical equivalence.
-PDF prose uses its text layer; PDF cell topology is explicitly `not_run`, while
-requested downstream Word provides the logical-cell audit from `07_`.
+PDF prose uses its text layer and `audit_pdf_tables()` verifies PDF table cells via `page.find_tables()` grids and spatial row-band matching, while requested downstream Word provides the logical-cell OMML audit from `07_`.
 Scanned/image-only PDFs require OCR or a separate text stream. DOCX checks include style definitions/dependencies,
 footnote/endnote definitions, relationship IDs/targets, XML and ZIP integrity.
 These checks supplement visual review.

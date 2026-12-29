@@ -90,7 +90,10 @@ def build_lossless_pdf_from_images(images: list[Path], out_pdf: Path) -> list[di
                 rgb = composite_on_white_rgb(fixed)
                 w, h = rgb.size
                 buf = io.BytesIO()
-                rgb.save(buf, format="JPEG", quality=95)
+                if img_path.suffix.lower() in (".jpg", ".jpeg"):
+                    rgb.save(buf, format="JPEG", quality=95)
+                else:
+                    rgb.save(buf, format="PNG")
                 img_bytes = buf.getvalue()
             else:
                 w, h = orig_w, orig_h
@@ -146,6 +149,10 @@ def main() -> int:
     src = Path(args.source).resolve()
     root = Path(args.out).resolve()
     book = args.book.strip()
+    if not book or Path(book).name != book or "/" in book or "\\" in book or book in {".", ".."}:
+        sys.exit(f"[ERROR] --book must be a clean basename without path separators: {book!r}")
+    if args.route == "a" and (not args.provider or "/" in args.provider or "\\" in args.provider or ".." in args.provider):
+        sys.exit(f"[ERROR] --provider must be a clean identifier without path separators: {args.provider!r}")
 
     if not src.exists():
         sys.exit(f"[ERROR] Source not found: {src}")
@@ -238,7 +245,7 @@ def main() -> int:
         verifier_name = args.verifier or "本地异源校验"
         independent_engine = verifier_name != "脚本与结构校验"
         route_mode = "cloud_with_local_verify" if independent_engine else "cloud_low_spec_degraded"
-        badge = "已通过本地异源校验" if independent_engine else "未经异源校验"
+        badge = "待核验" if independent_engine else "未经异源校验"
         local_primary = None
     else:
         local_primary = (args.local_primary or "local-ocr").strip()
@@ -247,7 +254,7 @@ def main() -> int:
             sys.exit("[ERROR] Verifier engine must differ from primary local OCR engine (same-model re-run is forbidden).")
         independent_engine = verifier_name != "脚本与结构校验"
         route_mode = "local_dual_serial" if independent_engine else "local_single_degraded"
-        badge = "已通过本地双引擎异源校验" if independent_engine else "未经异源校验"
+        badge = "待核验" if independent_engine else "仅本地单路待复核"
 
     project_manifest = {
         "schema_version": "2.1",

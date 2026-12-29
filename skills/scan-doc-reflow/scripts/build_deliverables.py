@@ -351,7 +351,9 @@ def preprocess_callouts(md_text: str, target: str) -> str:
         if m and m.group(1).lower() in CALLOUT_META:
             key = m.group(1).lower()
             label_cn, css_cls = CALLOUT_META[key]
-            custom_title = (m.group(2) or "").strip()
+            # Extract custom title from the ORIGINAL unmasked line so inline math/code survives.
+            raw_m = callout_head_re.match(lines[i])
+            custom_title = ((raw_m.group(2) if raw_m else m.group(2)) or "").strip()
             heading = f"**【{label_cn}】{custom_title}**" if custom_title else f"**【{label_cn}】**"
 
             block_body: list[str] = []
@@ -412,11 +414,15 @@ def scan_fill_blank_risks(md_text: str) -> list[dict]:
     """Advisory scan for lines that look like fill-in-the-blank items missing blank underscores."""
     advisories: list[dict] = []
     blank_present_re = re.compile(r"＿{2,}|_{3,}|（\s{2,}）|\(\s{2,}\)")
-    for idx, ln in enumerate(mask_code_and_math(md_text).splitlines(), 1):
+    raw_lines = md_text.splitlines()
+    for idx, (raw, ln) in enumerate(zip(raw_lines, mask_code_and_math(md_text).splitlines()), 1):
         s = ln.strip()
         if not s or s.startswith("#") or s.startswith("|") or s.startswith("!"):
             continue
         if blank_present_re.search(s):
+            continue
+        # Do not flag lines whose trailing whitespace before punctuation came from masked math ($...$).
+        if re.search(r"[，、]\s*[。？！]$", s) and not re.search(r"[，、]\s*[。？！]$", raw.strip()):
             continue
         if re.search(r"[，、]\s*[。？！]$", s) or ("填空" in s and re.search(r"[，、：:]\s*$", s)):
             advisories.append({"line": idx, "issue": "possible_missing_fill_blank", "excerpt": s[:80]})
@@ -550,6 +556,8 @@ try {
 
 def run_adaptive_docx_render_qa(docx_path: Path, qa_dir: Path) -> dict:
     """4-tier adaptive DOCX render QA: Word COM -> WPS COM -> LibreOffice -> pure XML fallback."""
+    if qa_dir.resolve() == docx_path.resolve().parent:
+        raise ValueError(f"--docx-qa-dir must not equal the deliverable directory (would risk deleting {docx_path.name}): {qa_dir}")
     qa_dir.mkdir(parents=True, exist_ok=True)
     rendered_pdf = qa_dir / f"{docx_path.stem}.pdf"
     if rendered_pdf.is_file():
@@ -1012,9 +1020,9 @@ def parse_structured_json(md_body: str, book_title: str, meta: dict) -> dict:
         pr_m = re.search(r"(?:原笔记|原书)(?:\s+(前言|目录))?\s*p\.(\d+)\b", visible)
         if pr_m:
             printed_pages.append({"namespace": (pr_m.group(1) or "").strip(), "folio": int(pr_m.group(2))})
-        fm = re.search(r"!\[([^\]]*)\]\((image/[^)]+)\)", visible)
-        if fm:
-            figures.append({"caption": fm.group(1), "path_rel": fm.group(2)})
+    for ref in markdown_images(md_body):
+        if ref.target and ref.target.startswith("image/"):
+            figures.append({"caption": ref.alt, "path_rel": ref.target})
     page_markers = source_pdf_pages if source_pdf_pages else [p["folio"] for p in printed_pages]
     return {
         "schema_version": "2.2",
@@ -1343,15 +1351,22 @@ def _run_build(args) -> int:
     for rname in refs:
         cand_svg = svg_dir / rname
         cand_png = svg_png_dir / rname
+        dst_img = img_out_dir / rname
+        if not dst_img.resolve().is_relative_to(img_out_dir.resolve()):
+            raise ValueError(f"Image reference escapes output image/ dir: {rname}")
+        dst_img.parent.mkdir(parents=True, exist_ok=True)
         if cand_svg.is_file():
-            shutil.copy2(cand_svg, img_out_dir / rname)
+            if cand_svg.resolve() != dst_img.resolve():
+                shutil.copy2(cand_svg, dst_img)
         elif cand_png.is_file():
-            shutil.copy2(cand_png, img_out_dir / rname)
+            if cand_png.resolve() != dst_img.resolve():
+                shutil.copy2(cand_png, dst_img)
         else:
             missing_imgs.append(rname)
 
     md_out = md_pkg_dir / f"{book}.md"
-    md_out.write_text(md_text, encoding="utf-8", newline="")
+    if md_src.resolve() != md_out.resolve():
+        md_out.write_text(md_text, encoding="utf-8", newline="")
 
     # Determine CSS & intermediate print-stage HTML path (strictly in 01_工程/byproducts/, NEVER in outdir)
     if args.print_css:
@@ -1364,6 +1379,8 @@ def _run_build(args) -> int:
         print_css += "\n.choice-options, .choice-options p, .statement-list, .statement-list p { margin-left: 2em; text-indent: 0; }\n.choice-options p, .statement-list p { margin-left: 0; }\n"
     if args.print_html:
         print_html_out = Path(args.print_html).resolve()
+        if print_html_out in source_inputs:
+            raise ValueError("--print-html must not overwrite a source input file")
     else:
         byproducts_dir = outdir.parent / "01_工程" / "byproducts"
         stage_name = "sample_print_stage.html" if outdir.name == "02_样页审阅" else "print_stage.html"
@@ -1424,15 +1441,18 @@ def _run_build(args) -> int:
         render_html_path = print_html_out.with_name(print_html_out.stem + "_toc_probe.html")
         render_html_path.write_text(chromium_html, encoding="utf-8")
 
-    # 2. PDF via headless Edge/Chrome (with timeout and stderr reporting on failure)
+    # 2. PDF via headless Edge/Chrome (with timeout and temp output to never reuse stale PDFs)
     pdf_out = outdir / f"{book}.pdf"
+    raw_pdf_tmp = outdir / f"_{book}.raw_chrome.tmp.pdf"
     try:
         if "pdf" in active_formats:
             browser = find_browser()
             if not browser:
                 raise SystemExit("[ERROR] Neither Edge nor Chrome/Chromium found for PDF rendering.")
-            profile_dir = print_html_out.parent / f".sdr_chromium_{os.getpid()}"
-            win_profile_dir = print_html_out.parent / f".sdr_chromium_{os.getpid()}_win"
+            raw_pdf_tmp.unlink(missing_ok=True)
+            uid = os.urandom(4).hex()
+            profile_dir = print_html_out.parent / f".sdr_chromium_{uid}"
+            win_profile_dir = print_html_out.parent / f".sdr_chromium_{uid}_win"
             shutil.rmtree(profile_dir, ignore_errors=True)
             shutil.rmtree(win_profile_dir, ignore_errors=True)
             profile_dir.mkdir(parents=True, exist_ok=True)
@@ -1442,18 +1462,18 @@ def _run_build(args) -> int:
             ]
             try:
                 res = subprocess.run(
-                    [browser, *base_browser_flags, f"--user-data-dir={profile_dir}", f"--print-to-pdf={pdf_out}", render_html_path.as_uri()],
+                    [browser, *base_browser_flags, f"--user-data-dir={profile_dir}", f"--print-to-pdf={raw_pdf_tmp}", render_html_path.as_uri()],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
                     encoding="utf-8", errors="replace", env=utf8_env(),
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     timeout=180,
                 )
-                if platform.system() == "Windows" and not pdf_out.is_file():
+                if platform.system() == "Windows" and not raw_pdf_tmp.is_file():
                     win_profile_dir.mkdir(parents=True, exist_ok=True)
                     res = run_windows_browser_start_process(
                         browser,
-                        [*base_browser_flags, f"--user-data-dir={win_profile_dir}", f"--print-to-pdf={pdf_out}", render_html_path.as_uri()],
+                        [*base_browser_flags, f"--user-data-dir={win_profile_dir}", f"--print-to-pdf={raw_pdf_tmp}", render_html_path.as_uri()],
                         env=utf8_env(), timeout=180,
                     )
             except subprocess.TimeoutExpired:
@@ -1461,10 +1481,20 @@ def _run_build(args) -> int:
             finally:
                 shutil.rmtree(profile_dir, ignore_errors=True)
                 shutil.rmtree(win_profile_dir, ignore_errors=True)
-            if res.returncode != 0 or not pdf_out.is_file():
+            if res.returncode != 0 or not raw_pdf_tmp.is_file() or raw_pdf_tmp.stat().st_size == 0:
                 err_snip = (res.stderr or "").strip()[:400]
+                raw_pdf_tmp.unlink(missing_ok=True)
                 raise SystemExit(f"[ERROR] Headless browser failed (exit={res.returncode}): {err_snip}")
+            try:
+                raw_pdf_tmp.replace(pdf_out)
+            except PermissionError:
+                raw_pdf_tmp.unlink(missing_ok=True)
+                raise SystemExit(
+                    f"[ERROR] Cannot overwrite {pdf_out} because it is currently open in a PDF viewer. "
+                    "Please close the PDF viewer and re-run."
+                )
     finally:
+        raw_pdf_tmp.unlink(missing_ok=True)
         if used_sentinel and render_html_path != print_html_out and render_html_path.is_file():
             render_html_path.unlink(missing_ok=True)
 
@@ -1475,7 +1505,7 @@ def _run_build(args) -> int:
     pdf_text = ""
     if "pdf" in active_formats:
         with pymupdf.open(str(pdf_out)) as pdf_doc:
-            pdf_doc.set_metadata({**pdf_doc.metadata, "title": display_title, "author": metadata["author"], "subject": metadata["subject"],
+            pdf_doc.set_metadata({**(pdf_doc.metadata or {}), "title": display_title, "author": metadata["author"], "subject": metadata["subject"],
                                   "keywords": " | ".join(v for v in (metadata["version"], metadata["date"], metadata["badge"]) if v)})
             extracted = _extract_sentinel_link_toc(pdf_doc, sentinel_headings) if used_sentinel else None
             pdf_pages = pdf_doc.page_count

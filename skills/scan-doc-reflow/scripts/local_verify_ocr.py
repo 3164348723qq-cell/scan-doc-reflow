@@ -22,8 +22,8 @@ SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from _common import encode_image_for_vlm, list_source_images, now_iso, verify_local_openai_server, read_utf8
-from _markdown import strip_genuine_html
+from _common import encode_image_for_vlm, list_source_images, make_local_session, now_iso, verify_local_openai_server, read_utf8, sha256_file
+from _markdown import markdown_images, strip_genuine_html
 
 DEFAULT_PROMPT = (
     "请逐字逐行准确识别图片中的所有手写/印刷文字、数学公式和表格，输出为 Markdown。"
@@ -36,7 +36,13 @@ DEFAULT_PROMPT = (
 
 def normalize_for_diff(text: str) -> str:
     text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
-    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)
+    text = re.sub(r"\[\[UNCERTAIN[^\]]*\]\]|\[FIGURE[^\]]*\]", "", text)
+    try:
+        refs = markdown_images(text)
+        for ref in reversed(refs):
+            text = text[:ref.start] + text[ref.end:]
+    except ValueError:
+        text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)
     text = strip_genuine_html(text)
     text = re.sub(r"\s+", "", text)
     return text.lower()
@@ -57,7 +63,7 @@ def ocr_image(base_url: str, model: str, image_path: Path, prompt: str, max_toke
         "temperature": 0.0,
     }
     t0 = time.time()
-    r = requests.post(f"{base_url}/chat/completions", json=payload, timeout=300)
+    r = make_local_session().post(f"{base_url}/chat/completions", json=payload, timeout=300)
     r.raise_for_status()
     resp = r.json()
     elapsed = round(time.time() - t0, 2)
@@ -90,7 +96,7 @@ def load_recorded_pages(jsonl_path: Path) -> set[int]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Local official lightweight OCR cross-verification runner.")
-    parser.add_argument("--base-url", default="http://127.0.0.1:11434/v1", help="Local verifier OpenAI-compatible URL")
+    parser.add_argument("--base-url", default="http://127.0.0.1:18000/v1", help="Local verifier OpenAI-compatible URL (avoid Ollama 11434)")
     parser.add_argument("--model", default="model", help="Expected model ID")
     parser.add_argument("--engine-label", default="local-bf16-verifier", help="Engine label recorded in telemetry/summary")
     parser.add_argument("--images-dir", required=True, help="Directory with page images")
@@ -115,7 +121,16 @@ def main() -> int:
     if args.pages.lower() == "all":
         selected = list(range(1, len(all_imgs) + 1))
     else:
-        selected = [int(x.strip()) for x in args.pages.split(",") if x.strip()]
+        selected = []
+        for tok in args.pages.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            if "-" in tok:
+                a, b = tok.split("-", 1)
+                selected.extend(range(int(a), int(b) + 1))
+            else:
+                selected.append(int(tok))
 
     telem_path = outdir / "verifier_telemetry.jsonl"
     diff_path = outdir / "diff_audit.jsonl"
@@ -135,12 +150,16 @@ def main() -> int:
         else:
             print(f"[p{pno:02d}] running local verifier on {img_path.name} ...", flush=True)
             v_text, stats = ocr_image(info["base_url"], args.model, img_path, DEFAULT_PROMPT, args.max_tokens)
-            out_md.write_text(v_text, encoding="utf-8")
+            tmp_md = out_md.with_suffix(".md.tmp")
+            tmp_md.write_text(v_text, encoding="utf-8")
+            tmp_md.replace(out_md)
             freshly_run = True
             print(f"[p{pno:02d}] done in {stats['elapsed_sec']}s ({len(v_text)} chars, finish={stats['finish_reason']})", flush=True)
 
         primary_md_path = primary_dir / f"page_{pno:04d}.md"
         primary_text = read_utf8(primary_md_path) if primary_md_path.is_file() else ""
+        primary_sha = sha256_file(primary_md_path) if primary_md_path.is_file() else None
+        verifier_sha = sha256_file(out_md) if out_md.is_file() else None
         sim = round(difflib.SequenceMatcher(None, normalize_for_diff(primary_text), normalize_for_diff(v_text)).ratio(), 4)
         uncertain_hits = re.findall(r"\[\[UNCERTAIN[^\]]*\]\]", v_text)
 
@@ -154,6 +173,8 @@ def main() -> int:
         d_rec = {
             "pdf_page": pno,
             "primary_source": args.primary_label,
+            "primary_sha256": primary_sha,
+            "verifier_sha256": verifier_sha,
             "primary_chars": len(primary_text),
             "verifier_chars": len(v_text),
             "normalized_similarity": sim,
@@ -170,19 +191,27 @@ def main() -> int:
             recorded_diff_pages.add(pno)
         summary_rows.append(d_rec)
 
+    avg_sim = round(sum(r["normalized_similarity"] for r in summary_rows) / max(len(summary_rows), 1), 4)
+    flagged = [r["pdf_page"] for r in summary_rows if r["needs_visual_check"]]
+    verify_status = "pass" if (summary_rows and not flagged and avg_sim >= 0.70) else "warn"
     (outdir / "verification_summary.json").write_text(
         json.dumps({
-            "schema_version": "2.0",
+            "schema_version": "2.1",
+            "status": verify_status,
+            "mode": "cross-source",
+            "independent": args.primary_label.strip().casefold() != args.engine_label.strip().casefold(),
+            "primary_engine": args.primary_label,
+            "verifier_engine": args.engine_label,
             "engine": args.engine_label,
             "pages_verified": len(summary_rows),
-            "avg_similarity": round(sum(r["normalized_similarity"] for r in summary_rows) / max(len(summary_rows), 1), 4),
-            "flagged_pages": [r["pdf_page"] for r in summary_rows if r["needs_visual_check"]],
+            "avg_similarity": avg_sim,
+            "flagged_pages": flagged,
             "rows": summary_rows,
             "completed_at": now_iso(),
         }, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    print(json.dumps({"status": "ok", "verified": len(summary_rows)}, ensure_ascii=False))
+    print(json.dumps({"status": verify_status, "verified": len(summary_rows), "flagged": len(flagged), "avg_similarity": avg_sim}, ensure_ascii=False))
     return 0
 
 

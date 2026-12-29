@@ -34,12 +34,40 @@ def file_record(path: Path, base: Path) -> dict:
 
 
 def existing_evidence(path: Path, fallback: dict) -> dict:
-    """Retain an existing ledger/telemetry record instead of erasing it on rerun."""
+    """Retain an existing ledger/telemetry record instead of erasing it on rerun.
+
+    Preserves any dict carrying real `items` or `records` even if its top-level
+    status is `"pending"` (workbench-synced ledgers must never be silently wiped).
+    """
     if path.is_file():
         data = json.loads(read_utf8(path))
-        if isinstance(data, dict) and data and data.get("status") not in {"pending", "todo", "tbd"}:
-            return data
+        if isinstance(data, dict) and data:
+            has_entries = bool(data.get("items") or data.get("records"))
+            if has_entries or data.get("status") not in {"pending", "todo", "tbd"}:
+                return data
     return fallback
+
+
+def _merge_stage_timings(path: Path, qa_stages: dict | None, generated: str) -> dict:
+    """Merge build timing into an existing stage_timings ledger without losing OCR/verify history."""
+    merged_stages: dict = {}
+    extra: dict = {}
+    if path.is_file():
+        try:
+            old = json.loads(read_utf8(path))
+            if isinstance(old, dict):
+                if isinstance(old.get("stages"), dict):
+                    merged_stages.update(old["stages"])
+                for k, v in old.items():
+                    if k not in {"generated_at", "stages"}:
+                        extra[k] = v
+        except (OSError, ValueError):
+            pass
+    if isinstance(qa_stages, dict):
+        merged_stages.update(qa_stages)
+    if not merged_stages:
+        merged_stages["build"] = {"status": "unknown", "elapsed_sec": None}
+    return {"generated_at": generated, **extra, "stages": merged_stages}
 
 
 def package_delivery(project: Path, *, book: str, build_qa: Path | None = None,
@@ -97,30 +125,54 @@ def package_delivery(project: Path, *, book: str, build_qa: Path | None = None,
     if audit is not None:
         if not isinstance(audit, dict) or audit.get("status") not in {"pass", "warn", "fail", "degraded", "not_run"}:
             raise ValueError("Invalid content audit summary")
-        # Audits must be bound to measured inputs; a bare {status: pass} is not evidence.
+        # Audits must be bound to measured inputs AND match this book's current deliverables.
         bindings = audit.get("inputs", {})
-        bound = bool(bindings) and all(isinstance(meta, dict) and isinstance(meta.get("path"), str)
-                    and inside(project, audit_path.parent / meta["path"]).is_file()
-                    and sha256_file(inside(project, audit_path.parent / meta["path"])) == meta.get("sha256")
-                    for meta in bindings.values())
+        expected_targets = {
+            key: (delivery / rel).resolve()
+            for key, rel in zip(
+                [k for k in ("pdf", "docx", "json", "md") if k in active_formats],
+                format_artifact_paths(book, tuple(k for k in ("pdf", "docx", "json", "md") if k in active_formats)),
+            )
+        }
+        # Normalize key name `md` -> `markdown` to match audit_deliverables.py
+        if "md" in expected_targets:
+            expected_targets["markdown"] = expected_targets.pop("md")
+        bound = bool(bindings)
+        target_mismatch = []
+        for role, meta in bindings.items():
+            if not isinstance(meta, dict) or not isinstance(meta.get("path"), str):
+                bound = False
+                continue
+            target = inside(project, audit_path.parent / meta["path"])
+            if not target.is_file() or sha256_file(target) != meta.get("sha256"):
+                bound = False
+                continue
+            if role in expected_targets and target != expected_targets[role]:
+                # Allow auditing the curated source Markdown when its bytes match the packaged deliverable.
+                if role == "markdown" and sha256_file(target) == sha256_file(expected_targets[role]):
+                    continue
+                target_mismatch.append(f"Audit input '{role}' points to {target.name}, expected {expected_targets[role].name}")
+                bound = False
+        note = "Measured content audit; visual review status is separate."
+        if target_mismatch:
+            note = "; ".join(target_mismatch)
         review.update(status=audit["status"] if bound else "fail", audit=audit,
                       audit_evidence=file_record(audit_path, archive),
-                      note="Measured content audit; visual review status is separate.")
+                      note=note)
         # Rebase nested audit inputs for standalone QA archive validation/readers.
         for meta in bindings.values():
             if isinstance(meta, dict) and isinstance(meta.get("path"), str):
                 meta["path"] = Path(os.path.relpath(inside(project, audit_path.parent / meta["path"]), archive)).as_posix()
     write_json(archive / "quality_review.json", review)
-    defects = existing_evidence(archive / "source_defects.json", {"generated_at": generated, "status": "unknown", "records": [],
-               "note": "No source-defect ledger supplied; empty records do not assert zero source defects."})
+    defects = existing_evidence(archive / "source_defects.json", {"generated_at": generated, "status": "unknown", "items": [],
+               "note": "No source-defect ledger supplied; empty items do not assert zero source defects."})
     write_json(archive / "source_defects.json", defects)
     files = sorted(path for path in delivery.rglob("*") if path.is_file()
                    and path not in {delivery / "SHA256SUMS.txt", delivery / "delivery_manifest.json"})
     metrics = {"generated_at": generated, "status": "pass", "files": [file_record(path, delivery) for path in files],
                "total_bytes": sum(path.stat().st_size for path in files)}
     write_json(archive / "artifact_metrics.json", metrics)
-    write_json(archive / "stage_timings.json", {"generated_at": generated,
-               "stages": qa.get("stage_timings", {"build": {"status": "unknown", "elapsed_sec": None}})})
+    write_json(archive / "stage_timings.json", _merge_stage_timings(archive / "stage_timings.json", qa.get("stage_timings"), generated))
     telemetry = existing_evidence(archive / "ocr_telemetry_summary.json", {"generated_at": generated, "status": "not_run",
                "pages_processed": None, "elapsed_sec": None, "note": "Packaging did not run or measure OCR."})
     write_json(archive / "ocr_telemetry_summary.json", telemetry)

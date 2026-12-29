@@ -102,9 +102,12 @@ def inspect_asset(asset_path: Path) -> tuple[int | None, int | None, list[str]]:
         w = h = None
         vb = root.attrib.get("viewBox") or root.attrib.get("viewbox")
         if vb:
-            parts = [float(x) for x in re.split(r"[\s,]+", vb.strip()) if x]
-            if len(parts) == 4:
-                w, h = int(round(parts[2])), int(round(parts[3]))
+            try:
+                parts = [float(x) for x in re.split(r"[\s,]+", vb.strip()) if x]
+                if len(parts) == 4:
+                    w, h = int(round(parts[2])), int(round(parts[3]))
+            except ValueError:
+                warnings.append("svg_invalid_viewBox")
         else:
             warnings.append("svg_missing_viewBox")
 
@@ -119,21 +122,43 @@ def inspect_asset(asset_path: Path) -> tuple[int | None, int | None, list[str]]:
         if h is None:
             h = parse_dim(root.attrib.get("height"))
 
-        # Check for full-canvas opaque white background <rect> that breaks dark mode
-        for elem in list(root)[:4]:
+        # Inspect full SVG tree for opaque white backdrop rects, invalid font-weight, and dark-mode risks.
+        has_theme_var = False
+        has_dark_fg = False
+        dark_tokens = {"#0f2c59", "#334155", "#1e40af", "#0f172a", "#1e293b", "#000", "#000000"}
+        for elem in root.iter():
             tag = elem.tag.split("}")[-1].lower()
+            style = elem.attrib.get("style") or ""
+            if "var(" in style or "currentColor" in (elem.attrib.get("fill") or "") or "currentColor" in (elem.attrib.get("stroke") or "") or "prefers-color-scheme" in style:
+                has_theme_var = True
+            for col_attr in (elem.attrib.get("fill"), elem.attrib.get("stroke")):
+                if col_attr and col_attr.strip().lower() in dark_tokens:
+                    has_dark_fg = True
+            fw = elem.attrib.get("font-weight")
+            if fw is not None and fw.strip().lower() not in {"normal", "bold", "bolder", "lighter", "100", "200", "300", "400", "500", "600", "700", "800", "900"}:
+                warnings.append(f"svg_invalid_font_weight:{fw}")
             if tag != "rect":
                 continue
-            fill = (elem.attrib.get("fill") or "").strip().lower()
+            fill = (elem.attrib.get("fill") or "").strip().lower().replace(" ", "")
+            if not fill and "fill:" in style.lower():
+                fm = re.search(r"fill\s*:\s*([^;]+)", style, re.I)
+                fill = fm.group(1).strip().lower().replace(" ", "") if fm else ""
             if fill not in ("#fff", "#ffffff", "white", "rgb(255,255,255)"):
                 continue
+            op = (elem.attrib.get("fill-opacity") or elem.attrib.get("opacity") or "1").strip()
+            try:
+                if float(op) <= 0:
+                    continue
+            except ValueError:
+                pass
             rw = elem.attrib.get("width", "").strip()
             rh = elem.attrib.get("height", "").strip()
             full_w = rw == "100%" or (w and parse_dim(rw) is not None and parse_dim(rw) >= w * 0.9)
             full_h = rh == "100%" or (h and parse_dim(rh) is not None and parse_dim(rh) >= h * 0.9)
-            if full_w and full_h:
+            if full_w and full_h and "svg_opaque_white_background_rect" not in warnings:
                 warnings.append("svg_opaque_white_background_rect")
-                break
+        if has_dark_fg and not has_theme_var:
+            warnings.append("svg_low_dark_mode_contrast")
         return w, h, warnings
 
     try:
@@ -159,14 +184,24 @@ def normalize_markdown_for_web(md_body: str) -> tuple[str, list[dict]]:
 
 
 def strip_to_plain_text(md_text: str) -> str:
-    """Strip Markdown/HTML/LaTeX boilerplate into clean searchable plain text."""
-    txt = re.sub(r"```[\s\S]*?```", " ", md_text)
+    """Strip Markdown/HTML/LaTeX boilerplate into clean searchable plain text.
+
+    Retains fenced code body text (dropping only fence markers) so code snippets
+    in CS notes remain searchable in search_index.json.
+    """
+    txt = re.sub(r"(?m)^[ \t]*(?:`{3,}|~{3,})[^\n]*$", " ", md_text)
     txt = re.sub(r"<!--[\s\S]*?-->", " ", txt)
-    txt = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r" \1 ", txt)
+    try:
+        refs = markdown_images(txt)
+        for ref in reversed(refs):
+            txt = txt[:ref.start] + f" {ref.alt} " + txt[ref.end:]
+    except ValueError:
+        txt = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r" \1 ", txt)
     txt = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", txt)
     txt = re.sub(r"^\s*>\s*\[![A-Za-z]+\]\s*", "", txt, flags=re.M)
     txt = re.sub(r"^\s*#{1,6}\s+", "", txt, flags=re.M)
     txt = re.sub(r"^\s*>\s?", "", txt, flags=re.M)
+    txt = re.sub(r"(?m)^[ \t]*\|?(?:[ \t]*:?-{3,}:?[ \t]*\|)+[ \t]*:?-{3,}:?[ \t]*\|?[ \t]*$", " ", txt)
     txt = strip_genuine_html(txt)
     txt = re.sub(r"[\*`~|]", " ", txt)
     txt = re.sub(r"\$\$?", " ", txt)
@@ -175,7 +210,14 @@ def strip_to_plain_text(md_text: str) -> str:
 
 
 def extract_page_range(text: str) -> list[int] | None:
-    pages = [int(m.group(1) or m.group(2)) for m in re.finditer(r"<!--\s*page:(\d+)\s*-->|(?:原笔记|原书)\s*p\.(\d+)", text)]
+    pages: list[int] = []
+    for m in re.finditer(r"<!--\s*page:\s*(\d+)\s*-->|(?:原笔记|原书|原页)\s*p\.(\d+)(?:\s*[—–\-~到至]\s*p?\.?\s*(\d+))?", text):
+        if m.group(1):
+            pages.append(int(m.group(1)))
+        else:
+            pages.append(int(m.group(2)))
+            if m.group(3):
+                pages.append(int(m.group(3)))
     if not pages:
         return None
     return [min(pages), max(pages)]
@@ -207,23 +249,50 @@ def build_frontmatter(fields: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def slice_chapters(md_body: str) -> list[dict]:
-    """Slice Markdown cleanly on H1 (`# `) headings outside fenced code blocks."""
+def slice_chapters(md_body: str, split_level: str = "1") -> list[dict]:
+    """Slice Markdown cleanly on H1 (or H2 when split_level='2' or single-H1 'auto')."""
+    lines = md_body.splitlines()
+    visible_lines = mask_code_and_math(md_body).splitlines()
+    target_lvl = 1
+    if split_level == "2":
+        target_lvl = 2
+    elif split_level == "auto":
+        h1_cnt = sum(1 for ln, vis in zip(lines, visible_lines) if re.match(r"^\s*#\s+", vis) and re.match(r"^#\s+.+$", ln.strip()))
+        h2_cnt = sum(1 for ln, vis in zip(lines, visible_lines) if re.match(r"^\s*##\s+", vis) and re.match(r"^##\s+.+$", ln.strip()))
+        if h1_cnt <= 1 and h2_cnt >= 2:
+            target_lvl = 2
+
+    hdr_re = re.compile(rf"^{'#' * target_lvl}\s+(.+)$")
+    vis_re = re.compile(rf"^\s*{'#' * target_lvl}\s+")
     chapters: list[dict] = []
     cur_title: str | None = None
     cur_lines: list[str] = []
-    for ln, visible in zip(md_body.splitlines(), mask_code_and_math(md_body).splitlines()):
-        m_h1 = re.match(r"^#\s+(.+)$", ln.strip()) if re.match(r"^\s*#\s+", visible) else None
-        if m_h1:
+    in_comment = False
+    for ln, visible in zip(lines, visible_lines):
+        if "<!--" in ln and "-->" not in ln:
+            in_comment = True
+            cur_lines.append(ln)
+            continue
+        if in_comment:
+            cur_lines.append(ln)
+            if "-->" in ln:
+                in_comment = False
+            continue
+        m_h = hdr_re.match(ln.strip()) if vis_re.match(visible) else None
+        if m_h:
             if cur_lines and any(x.strip() for x in cur_lines):
-                chapters.append({"title": cur_title or "前言", "content": "\n".join(cur_lines).strip() + "\n"})
-            cur_title = m_h1.group(1).strip()
+                body = "\n".join(cur_lines).strip()
+                body = re.sub(r"(?:\n+[ \t]*---[ \t]*)+\Z", "", body).strip()
+                if body:
+                    chapters.append({"title": cur_title or "前言", "content": body + "\n"})
+            cur_title = m_h.group(1).strip()
             cur_lines = [ln]
             continue
         cur_lines.append(ln)
 
     if cur_lines and any(x.strip() for x in cur_lines):
-        chapters.append({"title": cur_title or "正文", "content": "\n".join(cur_lines).strip() + "\n"})
+        body = "\n".join(cur_lines).strip()
+        chapters.append({"title": cur_title or "正文", "content": body + "\n"})
     return chapters
 
 
@@ -231,7 +300,7 @@ def build_toc_and_sections(chapters: list[dict]) -> tuple[list[dict], list[dict]
     """Build nested tree TOC and flat searchable sections across sliced chapters."""
     toc_tree: list[dict] = []
     sections: list[dict] = []
-    used_ids: set[str] = set()
+    used_ids: set[str] = {ch["id"] for ch in chapters}
 
     def unique_id(prefix: str, title: str, sec_idx: int = 0) -> str:
         slug = slugify_ascii(title, "sec")
@@ -280,6 +349,7 @@ def build_toc_and_sections(chapters: list[dict]) -> tuple[list[dict], list[dict]
                 "title": cur_sec_title,
                 "file": ch_file,
                 "page_range": extract_page_range(body) or ch["page_range"],
+                "markdown": body,
                 "plain_text": plain,
                 "has_math": has_math,
             })
@@ -338,6 +408,7 @@ def build_structured_content(chapters: list[dict], sections: list[dict], *,
                     "file": sec["file"],
                     "page_range": sec["page_range"],
                     "has_math": sec["has_math"],
+                    "markdown": sec.get("markdown", ""),
                     "plain_text": sec["plain_text"],
                 }
                 for sec in by_chapter.get(ch["id"], [])
@@ -436,6 +507,7 @@ def main() -> int:
     ap.add_argument("--outdir", default=None, help="Explicit bundle root (defaults to <project>/07_网页与知识库准备 flat)")
     ap.add_argument("--subject", default=None, help="Optional subject category (e.g. 计算机基础)")
     ap.add_argument("--tags", default="", help="Optional comma-separated tags")
+    ap.add_argument("--split-level", choices=("1", "2", "auto"), default="1", help="Chapter split heading level (auto falls back to H2 for single-H1 notes)")
     ap.add_argument("--include-search-index", action="store_true", help="Also emit json/search_index.json with stripped plain_text")
     args = ap.parse_args()
 
@@ -474,7 +546,10 @@ def main() -> int:
     if companion.is_file():
         delivered = json.loads(read_utf8(companion))
         if (delivered.get("book_title") == book_title and
-                delivered.get("build_binding", {}).get("markdown_sha256") == sha256_file(md_src)):
+                (delivered.get("build_binding") or {}).get("markdown_sha256") == sha256_file(md_src)):
+            verified_badge = delivered.get("meta", {}).get("badge") or "待核验"
+        elif ((delivered.get("build_binding") or {}).get("book") == book_title and
+                (delivered.get("build_binding") or {}).get("markdown_sha256") == sha256_file(md_src)):
             verified_badge = delivered.get("meta", {}).get("badge") or "待核验"
 
     src_img_dir = (md_src.parent / "image").resolve()
@@ -575,7 +650,7 @@ def write_web_bundle(stage_root, md_body, references, ref_info, source_files, sl
     updated_at = now_iso()
 
     # Slice into md/chapters/*.md with ../image/ links and prev/next frontmatter
-    raw_chapters = slice_chapters(md_body)
+    raw_chapters = slice_chapters(md_body, split_level=getattr(args, "split_level", "1"))
     for idx, ch in enumerate(raw_chapters, 1):
         ch_slug = slugify_ascii(ch["title"], fallback_prefix=f"part-{idx:02d}")
         fname = f"{idx:02d}-{ch_slug}.md"

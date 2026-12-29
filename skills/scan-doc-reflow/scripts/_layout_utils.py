@@ -57,15 +57,20 @@ def _longest_dark_span_bounds(row: bytes | memoryview, width: int, threshold: in
 
 def _band_ink_density(samples: bytes | memoryview, stride: int, y_start: int, y_end: int,
                       x0: int, x1: int, threshold: int) -> float:
-    y0 = max(0, y_start)
-    y1 = max(y0, y_end)
-    if y1 <= y0 or x1 <= x0:
+    if stride <= 0:
+        return 0.0
+    height = len(samples) // stride
+    y0 = max(0, min(height, y_start))
+    y1 = max(y0, min(height, y_end))
+    cx0 = max(0, min(stride, x0))
+    cx1 = max(cx0, min(stride, x1))
+    if y1 <= y0 or cx1 <= cx0:
         return 0.0
     dark = 0
-    total = (y1 - y0) * (x1 - x0)
+    total = (y1 - y0) * (cx1 - cx0)
     for y in range(y0, y1):
         row = samples[y * stride:(y + 1) * stride]
-        for x in range(x0, x1):
+        for x in range(cx0, cx1):
             if row[x] < threshold:
                 dark += 1
     return dark / total if total else 0.0
@@ -212,7 +217,8 @@ def _table_signature(content: str) -> tuple[int, list[str]]:
         return 0, []
     lines = [ln.strip() for ln in content.splitlines() if ln.strip() and "|" in ln]
     if lines:
-        first_cells = [c.strip() for c in lines[0].strip("|").split("|")]
+        raw_line = re.sub(r"^\||(?<!\\)\|$", "", lines[0])
+        first_cells = [c.strip() for c in re.split(r"(?<!\\)\|", raw_line)]
         return len(first_cells), [_norm_compact(c) for c in first_cells]
     return 0, []
 

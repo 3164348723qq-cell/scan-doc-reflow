@@ -24,7 +24,7 @@ SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from _common import encode_image_for_vlm, list_source_images, now_iso, verify_local_openai_server, read_utf8
+from _common import encode_image_for_vlm, list_source_images, make_local_session, now_iso, verify_local_openai_server, read_utf8, sha256_file
 from _markdown import mechanical_math_warnings
 
 TABLE_RULE_LINE_RE = re.compile(r"^[\s|:=\-_*+]+$")
@@ -110,7 +110,11 @@ def ocr_image(
     if repetition_penalty is not None and repetition_penalty != 1.0:
         payload["repetition_penalty"] = repetition_penalty
     t0 = time.time()
-    r = requests.post(f"{base_url}/chat/completions", json=payload, timeout=300)
+    sess = make_local_session()
+    r = sess.post(f"{base_url}/chat/completions", json=payload, timeout=300)
+    if r.status_code == 400 and "repetition_penalty" in payload:
+        payload.pop("repetition_penalty", None)
+        r = sess.post(f"{base_url}/chat/completions", json=payload, timeout=300)
     r.raise_for_status()
     resp = r.json()
     elapsed = round(time.time() - t0, 2)
@@ -152,27 +156,54 @@ def main() -> int:
     if args.pages.lower() == "all":
         selected = list(range(1, len(all_imgs) + 1))
     else:
-        selected = [int(x.strip()) for x in args.pages.split(",") if x.strip()]
+        selected = []
+        for tok in args.pages.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            if "-" in tok:
+                a, b = tok.split("-", 1)
+                selected.extend(range(int(a), int(b) + 1))
+            else:
+                selected.append(int(tok))
 
+    cache_meta_path = outdir / "page_cache_meta.json"
+    cache_meta: dict = json.loads(read_utf8(cache_meta_path)) if cache_meta_path.is_file() else {}
     telem_path = outdir / "paddleocr_local_telemetry.jsonl"
     rows = []
     total_elapsed = 0.0
+    fresh_count = 0
 
     for pno in selected:
         if pno < 1 or pno > len(all_imgs):
+            print(f"[WARN] skipping out-of-range page {pno} (valid 1..{len(all_imgs)})", file=sys.stderr, flush=True)
             continue
         img_path = all_imgs[pno - 1]
+        img_sha = sha256_file(img_path)
         out_md = raw_dir / f"page_{pno:04d}.md"
+        meta_key = str(pno)
+        cached_entry = cache_meta.get(meta_key) if isinstance(cache_meta.get(meta_key), dict) else {}
+        cache_valid = (
+            not args.force
+            and out_md.is_file()
+            and out_md.stat().st_size > 0
+            and cached_entry.get("image_sha256") == img_sha
+            and cached_entry.get("model") == args.model
+            and cached_entry.get("task") == args.task
+            and cached_entry.get("max_tokens") == args.max_tokens
+            and cached_entry.get("finish_reason") != "length"
+        )
 
-        if not args.force and out_md.is_file() and out_md.stat().st_size > 0:
+        if cache_valid:
             text = read_utf8(out_md)
-            issues = check_mechanical_anomalies(text, "cached")
+            issues = check_mechanical_anomalies(text, cached_entry.get("finish_reason", "cached"))
             rec = {
                 "pdf_page": pno,
                 "engine": args.model,
                 "task": args.task,
                 "elapsed_sec": 0.0,
                 "finish_reason": "cached",
+                "orig_finish_reason": cached_entry.get("finish_reason"),
                 "chars": len(text),
                 "retried": False,
                 "anomalies": issues,
@@ -186,28 +217,49 @@ def main() -> int:
             retried = False
             retry_note = None
 
-            # Auto-retry once on severe issues (truncation, runaway loop, empty/short)
-            severe = [i for i in issues if i.startswith(("truncated_", "runaway_", "low_line_uniqueness", "too_short"))]
-            if severe:
-                print(f"[p{pno:02d}] anomaly detected {severe} -> auto-retrying with temp={args.retry_temp}, rep_penalty={args.retry_rep_penalty} ...", flush=True)
-                text2, stats2 = ocr_image(
-                    info["base_url"], args.model, img_path, args.task, args.max_tokens,
-                    temperature=args.retry_temp, top_p=0.9, repetition_penalty=args.retry_rep_penalty,
-                )
-                issues2 = check_mechanical_anomalies(text2, stats2.get("finish_reason"))
-                retried = True
-                stats["elapsed_sec"] = round(stats["elapsed_sec"] + stats2["elapsed_sec"], 2)
-                if len(issues2) < len(issues) or (len(issues2) == len(issues) and len(text2) > len(text) and stats2.get("finish_reason") == "stop"):
-                    retry_note = f"adopted_retry(prev={issues},new={issues2})"
-                    text, issues = text2, issues2
-                    stats["finish_reason"] = stats2.get("finish_reason")
-                    stats["completion_tokens"] = stats2.get("completion_tokens")
-                    stats["prompt_tokens"] = stats2.get("prompt_tokens")
-                else:
-                    retry_note = f"kept_first(first={issues},retry={issues2})"
+            # Auto-retry once on truncation/runaway loops (skip rep_penalty for too_short pages).
+            loop_issues = [i for i in issues if i.startswith(("truncated_", "runaway_", "low_line_uniqueness"))]
+            if loop_issues:
+                print(f"[p{pno:02d}] anomaly detected {loop_issues} -> auto-retrying with temp={args.retry_temp}, rep_penalty={args.retry_rep_penalty} ...", flush=True)
+                try:
+                    text2, stats2 = ocr_image(
+                        info["base_url"], args.model, img_path, args.task, args.max_tokens,
+                        temperature=args.retry_temp, top_p=0.9, repetition_penalty=args.retry_rep_penalty,
+                    )
+                    issues2 = check_mechanical_anomalies(text2, stats2.get("finish_reason"))
+                    retried = True
+                    stats["elapsed_sec"] = round(stats["elapsed_sec"] + stats2["elapsed_sec"], 2)
+                    # Prefer a non-truncated finish="stop" candidate over a length-truncated run.
+                    first_trunc = stats.get("finish_reason") == "length"
+                    retry_trunc = stats2.get("finish_reason") == "length"
+                    better = (first_trunc and not retry_trunc) or (
+                        first_trunc == retry_trunc
+                        and (len(issues2) < len(issues) or (len(issues2) == len(issues) and len(text2) > len(text)))
+                    )
+                    if better:
+                        retry_note = f"adopted_retry(prev={issues},new={issues2})"
+                        text, issues = text2, issues2
+                        stats["finish_reason"] = stats2.get("finish_reason")
+                        stats["completion_tokens"] = stats2.get("completion_tokens")
+                        stats["prompt_tokens"] = stats2.get("prompt_tokens")
+                    else:
+                        retry_note = f"kept_first(first={issues},retry={issues2})"
+                except Exception as exc:
+                    retry_note = f"retry_failed({str(exc)[:120]})"
 
-            out_md.write_text(text, encoding="utf-8")
+            tmp_md = out_md.with_suffix(".md.tmp")
+            tmp_md.write_text(text, encoding="utf-8")
+            tmp_md.replace(out_md)
+            cache_meta[meta_key] = {
+                "image_sha256": img_sha,
+                "model": args.model,
+                "task": args.task,
+                "max_tokens": args.max_tokens,
+                "finish_reason": stats.get("finish_reason"),
+            }
+            cache_meta_path.write_text(json.dumps(cache_meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             total_elapsed += stats["elapsed_sec"]
+            fresh_count += 1
             rec = {
                 "pdf_page": pno,
                 "engine": args.model,
@@ -231,12 +283,13 @@ def main() -> int:
         rows.append(rec)
 
     summary = {
-        "schema_version": "2.0",
+        "schema_version": "2.1",
         "engine": args.model,
         "task": args.task,
         "pages_processed": len(rows),
+        "fresh_pages": fresh_count,
         "total_elapsed_sec": round(total_elapsed, 2),
-        "avg_elapsed_sec": round(total_elapsed / max(len(rows), 1), 2),
+        "avg_elapsed_sec": round(total_elapsed / max(fresh_count, 1), 2) if fresh_count else 0.0,
         "anomaly_pages": [r["pdf_page"] for r in rows if r["anomalies"]],
         "retried_pages": [r["pdf_page"] for r in rows if r.get("retried")],
         "rows": rows,
